@@ -477,6 +477,14 @@ async fn register_object(
         if size < 0 || size as u64 > state.max_object_bytes {
             return Err(ApiError::TooLarge(state.max_object_bytes));
         }
+        if let Some(storage_ref) = request.storage_ref.as_deref()
+            && !storage_ref.starts_with("external://")
+            && !storage_ref.starts_with("ref://")
+        {
+            return Err(ApiError::BadRequest(
+                "external storage_ref must use external:// or ref://".into(),
+            ));
+        }
         (
             digest.to_ascii_lowercase(),
             request.storage_ref.clone(),
@@ -686,6 +694,18 @@ async fn create_promotion(
     if !valid_name(&request.name) || request.version.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "invalid promoted tool name or version".into(),
+        ));
+    }
+    if request
+        .target
+        .as_deref()
+        .is_some_and(|target| target != "local_tool_registry")
+    {
+        return Err(ApiError::BadRequest("unsupported promotion target".into()));
+    }
+    if request.scope == "project" && request.project_id.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::BadRequest(
+            "project scope requires project_id".into(),
         ));
     }
     if let Some(existing) =
@@ -919,10 +939,21 @@ async fn sweep(
                         .await?;
                     tx.commit().await?;
                 }
-                state
-                    .blobs
-                    .remove(object.get::<Option<String>, _>("storage_ref").as_deref())
-                    .await?;
+                let storage_ref: Option<String> = object.get("storage_ref");
+                let shared_count = if let Some(storage_ref) = storage_ref.as_deref() {
+                    sqlx::query(
+                        "SELECT COUNT(*) AS count FROM gc_objects WHERE storage_ref = ? AND state != 'deleted'",
+                    )
+                    .bind(storage_ref)
+                    .fetch_one(&state.db)
+                    .await?
+                    .get::<i64, _>("count")
+                } else {
+                    0
+                };
+                if shared_count <= 1 {
+                    state.blobs.remove(storage_ref.as_deref()).await?;
+                }
                 let mut tx = state.db.begin().await?;
                 sqlx::query(
                     "UPDATE gc_objects SET state = 'deleted', revision = revision + 1 WHERE id = ?",
@@ -1315,5 +1346,94 @@ mod tests {
             .await
             .expect("plan");
         assert_eq!(body_json(response).await["data"]["candidate_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn shared_content_is_kept_for_a_live_object() {
+        let (state, _dir) = test_state().await;
+        let app = build_router(state);
+        let content = base64::engine::general_purpose::STANDARD.encode("shared");
+        let create = |expires_at: i64| {
+            let content = content.clone();
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/objects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "kind": "cache",
+                        "name": "shared-cache",
+                        "content_base64": content,
+                        "expires_at": expires_at
+                    }))
+                    .expect("request"),
+                ))
+                .expect("request")
+        };
+        let first = body_json(app.clone().oneshot(create(0)).await.expect("first")).await;
+        let second = body_json(
+            app.clone()
+                .oneshot(create(now() + 3600))
+                .await
+                .expect("second"),
+        )
+        .await;
+        let first_id = first["data"]["id"].as_str().expect("first id").to_string();
+        let second_id = second["data"]["id"]
+            .as_str()
+            .expect("second id")
+            .to_string();
+        for id in [&first_id, &second_id] {
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/objects/{id}/seal"))
+                        .body(Body::empty())
+                        .expect("seal request"),
+                )
+                .await
+                .expect("seal");
+        }
+        let plan = body_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/sweeps")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"mode":"plan"}"#))
+                        .expect("plan request"),
+                )
+                .await
+                .expect("plan"),
+        )
+        .await;
+        let plan_id = plan["data"]["id"].as_str().expect("plan id");
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"mode":"apply", "plan_id": plan_id}))
+                            .expect("apply request"),
+                    ))
+                    .expect("apply request"),
+            )
+            .await
+            .expect("apply");
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!("/objects/{second_id}/content"))
+                    .body(Body::empty())
+                    .expect("content request"),
+            )
+            .await
+            .expect("content");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
