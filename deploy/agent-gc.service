@@ -1,0 +1,22 @@
+[Unit]
+Description=Agent GC standalone lifecycle service
+After=network-online.target
+
+[Service]
+Type=simple
+User=agent-gc
+Group=agent-gc
+WorkingDirectory=/opt/agent-gc
+EnvironmentFile=-/etc/agent-gc/agent-gc.env
+ExecStart=/opt/agent-gc/bin/agent-gc
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/agent-gc
+
+[Install]
+WantedBy=multi-user.target
+
