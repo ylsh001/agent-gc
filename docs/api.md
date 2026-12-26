@@ -70,6 +70,12 @@ result is persisted as `proposed`; it does not change the object until it is app
       -Uri "http://127.0.0.1:18086/ai-actions/$actionId/apply" `
       -ContentType "application/json" -Body '{}'
 
+Pass `object_ids` when a caller needs an exact bounded set. This is useful for repeatable
+evaluation and prevents unrelated historical objects from entering the plan.
+
+    @{ object_ids = @($id); max_objects = 1; policy_version = "gc.ai.v1" } |
+      ConvertTo-Json -Compress
+
 For an unattended bounded run, use `auto_apply`. The server still applies the same revision,
 reference, legal-hold, expiry, risk, and content checks for every action.
 

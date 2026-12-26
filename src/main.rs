@@ -379,6 +379,7 @@ struct CapturePathRequest {
 #[derive(Debug, Deserialize)]
 struct AiActionPlanRequest {
     max_objects: Option<i64>,
+    object_ids: Option<Vec<String>>,
     policy_version: Option<String>,
     auto_apply: Option<bool>,
 }
@@ -1269,6 +1270,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture", "model-actions"],
         "model_review": state.model.is_some(),
         "model_actions": state.model.is_some(),
+        "model_name": state.model.as_ref().map(|model| model.model.clone()),
         "ai_auto_promote": state.ai_auto_promote,
         "routes": ["/objects", "/workspaces", "/promotions", "/ai-actions", "/sweeps", "/events"]
     }))
@@ -1797,10 +1799,31 @@ async fn ai_action_plan(
     let limit = request.max_objects.unwrap_or(50).clamp(1, 200);
     let policy_version = request.policy_version.unwrap_or_else(|| "gc.ai.v1".into());
     let plan_id = format!("gcaiplan_{}", Uuid::new_v4().simple());
-    let rows = sqlx::query("SELECT * FROM gc_objects WHERE state IN ('retained', 'eligible') ORDER BY created_at ASC LIMIT ?")
+    let rows = if let Some(object_ids) = request.object_ids.as_ref() {
+        if object_ids.is_empty() || object_ids.len() > 200 {
+            return Err(ApiError::BadRequest(
+                "object_ids must contain between 1 and 200 ids".into(),
+            ));
+        }
+        let placeholders = std::iter::repeat_n("?", object_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = format!(
+            "SELECT * FROM gc_objects WHERE id IN ({placeholders}) AND state IN ('retained', 'eligible') ORDER BY created_at ASC"
+        );
+        let mut query = sqlx::query(&query);
+        for object_id in object_ids {
+            query = query.bind(object_id);
+        }
+        query.fetch_all(&state.db).await?
+    } else {
+        sqlx::query(
+            "SELECT * FROM gc_objects WHERE state IN ('retained', 'eligible') ORDER BY created_at ASC LIMIT ?",
+        )
         .bind(limit)
         .fetch_all(&state.db)
-        .await?;
+        .await?
+    };
     let mut actions = Vec::new();
     for row in rows {
         let object = object_from_row(&row);
@@ -3513,7 +3536,13 @@ mod tests {
                     .method("POST")
                     .uri("/ai-actions/plan")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"max_objects":1}"#))
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "object_ids": [object["data"]["id"]],
+                            "max_objects": 1
+                        }))
+                        .expect("plan body"),
+                    ))
                     .expect("plan"),
             )
             .await

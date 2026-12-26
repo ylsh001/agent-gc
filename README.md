@@ -113,6 +113,16 @@ successful objects are left undeleted.
 pwsh -File scripts/stress.ps1 -BaseUrl http://127.0.0.1:18086 -Concurrency 8 -RequestsPerWorker 50
 ```
 
+The model evaluation script runs a synthetic 12-question lifecycle exam. It reports decision
+accuracy, protected-object safety accuracy, p50/p95 planning and apply latency, and bounded batch
+throughput. See [docs/model-evaluation.md](docs/model-evaluation.md) for the question set and
+scoring rules.
+
+```powershell
+pwsh -File scripts/model-evaluation.ps1 -BaseUrl http://127.0.0.1:18086 -BatchSize 8 `
+  -OutputPath .\artifacts\model-evaluation.json
+```
+
 `ai-actions` is the model-driven lifecycle flow. `POST /ai-actions/plan` asks the configured
 OpenAI-compatible model for proposals for a bounded set of retained objects and stores each
 proposal as `proposed`. `POST /ai-actions/{id}/apply` rechecks the object revision, references,
