@@ -57,3 +57,25 @@ The intended future contract has three parts.
 
 No integration code is included in this standalone repository yet.
 
+## Workspace capture
+
+The service does not infer files from model text. A runner registers one or more task workspaces,
+then calls the recursive scan endpoint or reports an exact path observation when a child process
+creates or modifies a file. A registered external directory uses the same flow, so files outside
+the primary workspace can still be captured without allowing arbitrary filesystem traversal.
+
+Repeated scans are deduplicated by workspace, source path, and content hash. A changed file creates
+a new object while the previous object remains subject to its own retention policy. Symlinks and
+known dependency directories are skipped by the scanner.
+
+The service also runs a bounded periodic scan for every active workspace. This catches files made
+by nested child processes after the task runner registered the workspace. A runner can still call
+the precise capture endpoint for short-lived files that may disappear before the next scan.
+
+## Model review
+
+When model environment variables are configured, `POST /objects/{id}/ai-review` sends only object
+metadata to an OpenAI-compatible `/v1/chat/completions` endpoint. The response is parsed into a
+small allowlisted structure and stored in `gc_ai_reviews`. It is advisory only. The model cannot
+delete, retain, approve, or promote an object, and the API key is never persisted.
+

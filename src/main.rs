@@ -8,6 +8,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::Utc;
+use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,12 +16,18 @@ use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
 };
-use std::{env, path::PathBuf, str::FromStr};
+use std::{
+    env,
+    path::{Path as FsPath, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::fs;
 use tower_http::trace::TraceLayer;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 const VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 18086;
@@ -31,6 +38,9 @@ struct AppState {
     db: SqlitePool,
     blobs: BlobStore,
     max_object_bytes: u64,
+    model: Option<ModelClient>,
+    allowed_roots: Vec<PathBuf>,
+    watch_interval_ms: u64,
 }
 
 #[derive(Clone)]
@@ -38,6 +48,22 @@ struct BlobStore {
     root: PathBuf,
     staging: PathBuf,
     max_bytes: u64,
+}
+
+#[derive(Clone)]
+struct ModelClient {
+    http: HttpClient,
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelReview {
+    action: String,
+    confidence: f64,
+    reason: String,
+    suggested_retention: Option<String>,
 }
 
 impl BlobStore {
@@ -140,6 +166,10 @@ enum ApiError {
     TooLarge(u64),
     #[error("integrity failure: {0}")]
     Integrity(String),
+    #[error("model failure: {0}")]
+    Model(String),
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -170,6 +200,8 @@ impl IntoResponse for ApiError {
             Self::Conflict(_) => (StatusCode::CONFLICT, "GC-1003", false),
             Self::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "GC-1004", false),
             Self::Integrity(_) => (StatusCode::UNPROCESSABLE_ENTITY, "GC-1005", false),
+            Self::Model(_) => (StatusCode::BAD_GATEWAY, "GC-1010", true),
+            Self::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "GC-1030", true),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "GC-1000", true),
         };
         (
@@ -262,6 +294,53 @@ struct ListQuery {
 struct EventQuery {
     after: Option<i64>,
     limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWorkspaceRequest {
+    root_path: String,
+    task_id: Option<String>,
+    owner_id: Option<String>,
+    project_id: Option<String>,
+    scope: Option<String>,
+    expires_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanWorkspaceRequest {
+    max_files: Option<usize>,
+    max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapturePathRequest {
+    path: String,
+    operation: Option<String>,
+    process_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceView {
+    id: String,
+    task_id: Option<String>,
+    owner_id: String,
+    project_id: Option<String>,
+    root_path: String,
+    scope: String,
+    state: String,
+    created_at: i64,
+    last_scan_at: Option<i64>,
+    expires_at: Option<i64>,
+    revision: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanView {
+    workspace_id: String,
+    scanned_files: usize,
+    captured_objects: usize,
+    skipped_files: usize,
+    total_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -372,6 +451,109 @@ fn valid_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+impl ModelClient {
+    async fn review(&self, object: &ObjectView) -> Result<ModelReview, ApiError> {
+        let metadata = json!({
+            "kind": object.kind,
+            "name": object.name,
+            "scope": object.scope,
+            "size": object.size,
+            "mime": object.mime,
+            "sha256": object.sha256,
+            "retention_class": object.retention_class,
+            "source_task_id": object.source_task_id,
+            "source_attempt_id": object.source_attempt_id,
+            "source_delegation_id": object.source_delegation_id,
+            "project_id": object.project_id,
+            "manifest_ref": object.manifest_ref
+        });
+        let system = "You are an artifact lifecycle reviewer. Review only the supplied metadata. Do not invent file contents, credentials, permissions, or task context. Return one JSON object with action set to keep, review, purge, or promote, confidence as a number from 0 to 1, reason as a short sentence, and optional suggested_retention set to cache, failed, completed, or candidate. This is advisory only and never authorizes deletion.";
+        let response = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0,
+                "max_tokens": 300,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": metadata.to_string()}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|err| ApiError::Model(format!("model request failed: {err}")))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|err| ApiError::Model(format!("invalid model response: {err}")))?;
+        if !status.is_success() {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("model provider returned an error");
+            return Err(ApiError::Model(format!(
+                "model provider {status}: {message}"
+            )));
+        }
+        let content = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Model("model response has no message content".into()))?;
+        parse_model_review(content)
+    }
+}
+
+fn parse_model_review(content: &str) -> Result<ModelReview, ApiError> {
+    let trimmed = content.trim();
+    let json_text = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|text| text.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let start = json_text
+        .find('{')
+        .ok_or_else(|| ApiError::Model("model did not return JSON".into()))?;
+    let end = json_text
+        .rfind('}')
+        .ok_or_else(|| ApiError::Model("model did not return complete JSON".into()))?;
+    let value: Value = serde_json::from_str(&json_text[start..=end])
+        .map_err(|err| ApiError::Model(format!("model JSON parse failed: {err}")))?;
+    let action = value
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::Model("model review action is missing".into()))?;
+    if !matches!(action, "keep" | "review" | "purge" | "promote") {
+        return Err(ApiError::Model("model review action is invalid".into()));
+    }
+    let confidence = value
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("no reason supplied")
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    let suggested_retention = value
+        .get("suggested_retention")
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "cache" | "failed" | "completed" | "candidate"))
+        .map(str::to_string);
+    Ok(ModelReview {
+        action: action.to_string(),
+        confidence,
+        reason,
+        suggested_retention,
+    })
+}
+
 fn object_from_row(row: &SqliteRow) -> ObjectView {
     ObjectView {
         id: row.get("id"),
@@ -431,14 +613,290 @@ fn sweep_from_row(row: &SqliteRow, candidate_count: usize) -> SweepView {
     }
 }
 
-async fn health() -> Json<Value> {
+fn workspace_from_row(row: &SqliteRow) -> WorkspaceView {
+    WorkspaceView {
+        id: row.get("id"),
+        task_id: row.get("task_id"),
+        owner_id: row.get("owner_id"),
+        project_id: row.get("project_id"),
+        root_path: row.get("root_path"),
+        scope: row.get("scope"),
+        state: row.get("state"),
+        created_at: row.get("created_at"),
+        last_scan_at: row.get("last_scan_at"),
+        expires_at: row.get("expires_at"),
+        revision: row.get("revision"),
+    }
+}
+
+fn path_allowed(path: &FsPath, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots.is_empty() || allowed_roots.iter().any(|root| path.starts_with(root))
+}
+
+fn relative_name(root: &FsPath, path: &FsPath) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn skip_directory(path: &FsPath) -> bool {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                ".git" | "target" | "node_modules" | "blob-store" | ".agent-gc"
+            )
+        })
+}
+
+async fn workspace_row(state: &AppState, id: &str) -> Result<SqliteRow, ApiError> {
+    sqlx::query("SELECT * FROM gc_workspaces WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("workspace not found".into()))
+}
+
+async fn create_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateWorkspaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let root = std::fs::canonicalize(&request.root_path)
+        .map_err(|err| ApiError::BadRequest(format!("workspace root is unavailable: {err}")))?;
+    if !root.is_dir() {
+        return Err(ApiError::BadRequest(
+            "workspace root must be a directory".into(),
+        ));
+    }
+    if root.starts_with(&state.blobs.root) || !path_allowed(&root, &state.allowed_roots) {
+        return Err(ApiError::BadRequest(
+            "workspace root is outside allowed roots".into(),
+        ));
+    }
+    let scope = request.scope.as_deref().unwrap_or("task");
+    if !valid_scope(scope) {
+        return Err(ApiError::BadRequest("invalid workspace scope".into()));
+    }
+    let id = format!("gcws_{}", Uuid::new_v4().simple());
+    let created_at = now();
+    let expires_at = request.expires_at.or(Some(created_at + 30 * 24 * 60 * 60));
+    sqlx::query("INSERT INTO gc_workspaces(id, task_id, owner_id, project_id, root_path, scope, state, created_at, expires_at, revision) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 1)")
+        .bind(&id)
+        .bind(&request.task_id)
+        .bind(request.owner_id.unwrap_or_else(|| actor(&headers)))
+        .bind(&request.project_id)
+        .bind(root.to_string_lossy().to_string())
+        .bind(scope)
+        .bind(created_at)
+        .bind(expires_at)
+        .execute(&state.db)
+        .await?;
+    let row = workspace_row(&state, &id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"ok": true, "data": workspace_from_row(&row)})),
+    ))
+}
+
+async fn get_workspace(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let row = workspace_row(&state, &id).await?;
+    Ok(Json(json!({"ok": true, "data": workspace_from_row(&row)})))
+}
+
+async fn capture_existing_file(
+    state: &AppState,
+    workspace: &WorkspaceView,
+    path: &FsPath,
+    operation: &str,
+    process_id: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let metadata = fs::symlink_metadata(path).await.map_err(ApiError::io)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| ApiError::BadRequest(format!("captured path is unavailable: {err}")))?;
+    let root = PathBuf::from(&workspace.root_path);
+    if !canonical.starts_with(&root) || !path_allowed(&canonical, &state.allowed_roots) {
+        return Err(ApiError::BadRequest(
+            "captured path is outside workspace roots".into(),
+        ));
+    }
+    let bytes = fs::read(&canonical).await.map_err(ApiError::io)?;
+    if bytes.len() as u64 > state.max_object_bytes {
+        return Err(ApiError::TooLarge(state.max_object_bytes));
+    }
+    let (digest, storage_ref) = state.blobs.put(&bytes, None).await?;
+    let source_path = canonical.to_string_lossy().to_string();
+    let existing = sqlx::query("SELECT id FROM gc_objects WHERE workspace_id = ? AND source_path = ? AND sha256 = ? AND state != 'deleted'")
+        .bind(&workspace.id)
+        .bind(&source_path)
+        .bind(&digest)
+        .fetch_optional(&state.db)
+        .await?;
+    let (object_id, state_value) = if let Some(row) = existing {
+        (row.get::<String, _>("id"), "duplicate")
+    } else {
+        let object_id = format!("gcobj_{}", Uuid::new_v4().simple());
+        let created_at = now();
+        let name = relative_name(&root, &canonical);
+        sqlx::query("INSERT INTO gc_objects(id, kind, name, source_task_id, owner_id, project_id, scope, state, retention_class, sha256, size, mime, storage_ref, workspace_id, source_path, created_at, expires_at, revision) VALUES (?, 'file', ?, ?, ?, ?, ?, 'retained', 'candidate', ?, ?, 'application/octet-stream', ?, ?, ?, ?, ?, 1)")
+            .bind(&object_id)
+            .bind(if valid_name(&name) { name } else { object_id.clone() })
+            .bind(&workspace.task_id)
+            .bind(&workspace.owner_id)
+            .bind(&workspace.project_id)
+            .bind(&workspace.scope)
+            .bind(&digest)
+            .bind(i64::try_from(bytes.len()).map_err(|_| ApiError::TooLarge(state.max_object_bytes))?)
+            .bind(&storage_ref)
+            .bind(&workspace.id)
+            .bind(&source_path)
+            .bind(created_at)
+            .bind(created_at + retention_seconds("candidate"))
+            .execute(&state.db)
+            .await?;
+        sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES ('object.captured', ?, ?, ?)")
+            .bind(&object_id)
+            .bind(json!({"workspace_id": workspace.id, "source_path": source_path, "operation": operation}).to_string())
+            .bind(now())
+            .execute(&state.db)
+            .await?;
+        (object_id, "captured")
+    };
+    sqlx::query("INSERT INTO gc_file_observations(id, workspace_id, path, operation, process_id, observed_at, captured_object_id, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(format!("gcobs_{}", Uuid::new_v4().simple()))
+        .bind(&workspace.id)
+        .bind(&source_path)
+        .bind(operation)
+        .bind(process_id)
+        .bind(now())
+        .bind(&object_id)
+        .bind(state_value)
+        .execute(&state.db)
+        .await?;
+    Ok(Some(object_id))
+}
+
+async fn capture_path(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<CapturePathRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = workspace_from_row(&workspace_row(&state, &id).await?);
+    let path = std::fs::canonicalize(&request.path)
+        .map_err(|err| ApiError::BadRequest(format!("captured path is unavailable: {err}")))?;
+    let root = PathBuf::from(&workspace.root_path);
+    if !path.starts_with(&root) || !path_allowed(&path, &state.allowed_roots) {
+        return Err(ApiError::BadRequest(
+            "captured path is outside workspace".into(),
+        ));
+    }
+    let operation = request.operation.as_deref().unwrap_or("modify");
+    if !matches!(operation, "create" | "modify" | "rename") {
+        return Err(ApiError::BadRequest("invalid capture operation".into()));
+    }
+    let object_id = capture_existing_file(
+        &state,
+        &workspace,
+        &path,
+        operation,
+        request.process_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(
+        json!({"ok": true, "data": {"workspace_id": id, "captured": object_id.is_some(), "object_id": object_id}}),
+    ))
+}
+
+async fn scan_workspace_once(
+    state: &AppState,
+    workspace: &WorkspaceView,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<ScanView, ApiError> {
+    let root = PathBuf::from(&workspace.root_path);
+    let mut result = ScanView {
+        workspace_id: workspace.id.clone(),
+        scanned_files: 0,
+        captured_objects: 0,
+        skipped_files: 0,
+        total_bytes: 0,
+    };
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !(entry.file_type().is_dir() && skip_directory(entry.path()))
+        })
+    {
+        if result.scanned_files >= max_files {
+            result.skipped_files += 1;
+            break;
+        }
+        let Ok(entry) = entry else {
+            result.skipped_files += 1;
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        result.scanned_files += 1;
+        let Ok(metadata) = entry.metadata() else {
+            result.skipped_files += 1;
+            continue;
+        };
+        result.total_bytes = result.total_bytes.saturating_add(metadata.len());
+        if result.total_bytes > max_bytes || metadata.len() > state.max_object_bytes {
+            result.skipped_files += 1;
+            continue;
+        }
+        match capture_existing_file(state, workspace, entry.path(), "scan", None).await {
+            Ok(Some(_)) => result.captured_objects += 1,
+            Ok(None) | Err(_) => result.skipped_files += 1,
+        }
+    }
+    sqlx::query("UPDATE gc_workspaces SET last_scan_at = ?, revision = revision + 1 WHERE id = ?")
+        .bind(now())
+        .bind(&workspace.id)
+        .execute(&state.db)
+        .await?;
+    Ok(result)
+}
+
+async fn scan_workspace(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<ScanWorkspaceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = workspace_from_row(&workspace_row(&state, &id).await?);
+    let result = scan_workspace_once(
+        &state,
+        &workspace,
+        request.max_files.unwrap_or(5000).clamp(1, 100_000),
+        request
+            .max_bytes
+            .unwrap_or(state.max_object_bytes.saturating_mul(8)),
+    )
+    .await?;
+    Ok(Json(json!({"ok": true, "data": result})))
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "module": "agent-gc",
         "version": VERSION,
         "description": "AI task artifact cleanup and tool promotion",
-        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview"],
-        "routes": ["/objects", "/promotions", "/sweeps", "/events"]
+        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture"],
+        "model_review": state.model.is_some(),
+        "routes": ["/objects", "/workspaces", "/promotions", "/sweeps", "/events"]
     }))
 }
 
@@ -568,6 +1026,50 @@ async fn get_object(
         .await?
         .ok_or_else(|| ApiError::NotFound("object not found".into()))?;
     Ok(Json(json!({"ok": true, "data": object_from_row(&row)})))
+}
+
+async fn ai_review(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let model = state
+        .model
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("model integration is disabled".into()))?;
+    let row = sqlx::query("SELECT * FROM gc_objects WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("object not found".into()))?;
+    let object = object_from_row(&row);
+    let review = model.review(&object).await?;
+    let review_id = format!("gcreview_{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO gc_ai_reviews(id, object_id, model, action, confidence, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(&review_id)
+        .bind(&id)
+        .bind(&model.model)
+        .bind(&review.action)
+        .bind(review.confidence)
+        .bind(&review.reason)
+        .bind(now())
+        .execute(&state.db)
+        .await?;
+    sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES ('object.ai_reviewed', ?, ?, ?)")
+        .bind(&id)
+        .bind(json!({"review_id": review_id, "model": model.model, "action": review.action, "confidence": review.confidence}).to_string())
+        .bind(now())
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "data": {
+            "review_id": review_id,
+            "object_id": id,
+            "model": model.model,
+            "review": review,
+            "advisory_only": true
+        }
+    })))
 }
 
 async fn seal_object(
@@ -1023,6 +1525,7 @@ fn build_router(state: AppState) -> Router {
         .route("/__health", get(health))
         .route("/objects", post(register_object).get(list_objects))
         .route("/objects/{id}", get(get_object))
+        .route("/objects/{id}/ai-review", post(ai_review))
         .route("/objects/{id}/content", get(get_content))
         .route("/objects/{id}/seal", post(seal_object))
         .route("/objects/{id}/refs", post(add_ref))
@@ -1034,6 +1537,10 @@ fn build_router(state: AppState) -> Router {
         .route("/promotions/{id}", get(get_promotion))
         .route("/promotions/{id}/{decision}", post(decide_promotion))
         .route("/promotions/{id}/rollback", post(rollback_promotion))
+        .route("/workspaces", post(create_workspace))
+        .route("/workspaces/{id}", get(get_workspace))
+        .route("/workspaces/{id}/scan", post(scan_workspace))
+        .route("/workspaces/{id}/capture", post(capture_path))
         .route("/sweeps", post(sweep))
         .route("/sweeps/{id}", get(get_sweep))
         .route("/events", get(events))
@@ -1061,11 +1568,92 @@ async fn init_state() -> Result<AppState, ApiError> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_MAX_BYTES);
     let blobs = BlobStore::new(workspace.join("blob-store"), max_object_bytes).await?;
+    let model = match (
+        env::var("AGENT_GC_MODEL_BASE_URL").ok(),
+        env::var("AGENT_GC_MODEL_API_KEY").ok(),
+    ) {
+        (Some(base_url), Some(api_key))
+            if !base_url.trim().is_empty() && !api_key.trim().is_empty() =>
+        {
+            let timeout_ms = env::var("AGENT_GC_MODEL_TIMEOUT_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(60_000);
+            Some(ModelClient {
+                http: HttpClient::builder()
+                    .timeout(Duration::from_millis(timeout_ms))
+                    .build()
+                    .map_err(|err| {
+                        ApiError::Internal(format!("model client setup failed: {err}"))
+                    })?,
+                base_url: base_url.trim_end_matches('/').to_string(),
+                api_key,
+                model: env::var("AGENT_GC_MODEL_NAME").unwrap_or_else(|_| "gpt-6.3-astra".into()),
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            warn!("only one model setting is present, model review is disabled");
+            None
+        }
+        _ => None,
+    };
+    let allowed_roots = env::var("AGENT_GC_ALLOWED_ROOTS")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|value| !value.trim().is_empty())
+        .filter_map(|value| match std::fs::canonicalize(value) {
+            Ok(path) if path.is_dir() => Some(path),
+            _ => None,
+        })
+        .collect();
+    let watch_interval_ms = env::var("AGENT_GC_WATCH_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10_000);
     Ok(AppState {
         db,
         blobs,
         max_object_bytes,
+        model,
+        allowed_roots,
+        watch_interval_ms,
     })
+}
+
+fn spawn_workspace_watcher(state: AppState) {
+    if state.watch_interval_ms == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let interval = Duration::from_millis(state.watch_interval_ms);
+        loop {
+            tokio::time::sleep(interval).await;
+            let rows = match sqlx::query("SELECT * FROM gc_workspaces WHERE state = 'active' AND (expires_at IS NULL OR expires_at > ?)")
+                .bind(now())
+                .fetch_all(&state.db)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    warn!(error = %err, "workspace watcher query failed");
+                    continue;
+                }
+            };
+            for row in rows {
+                let workspace = workspace_from_row(&row);
+                if let Err(err) = scan_workspace_once(
+                    &state,
+                    &workspace,
+                    1000,
+                    state.max_object_bytes.saturating_mul(4),
+                )
+                .await
+                {
+                    warn!(workspace_id = %workspace.id, error = %err, "workspace watcher scan failed");
+                }
+            }
+        }
+    });
 }
 
 #[tokio::main]
@@ -1082,6 +1670,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    spawn_workspace_watcher(state.clone());
     let bind = env::var("AGENT_GC_BIND").unwrap_or_else(|_| format!("127.0.0.1:{DEFAULT_PORT}"));
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(listener) => listener,
@@ -1126,6 +1715,9 @@ mod tests {
                 db,
                 blobs,
                 max_object_bytes: DEFAULT_MAX_BYTES,
+                model: None,
+                allowed_roots: vec![],
+                watch_interval_ms: 0,
             },
             dir,
         )
@@ -1435,5 +2027,78 @@ mod tests {
             .await
             .expect("content");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn parses_fenced_model_review_without_trusting_unknown_values() {
+        let review = parse_model_review(
+            "```json\n{\"action\":\"review\",\"confidence\":1.2,\"reason\":\"needs provenance\",\"suggested_retention\":\"unknown\"}\n```",
+        )
+        .expect("review");
+        assert_eq!(review.action, "review");
+        assert_eq!(review.confidence, 1.0);
+        assert_eq!(review.suggested_retention, None);
+    }
+
+    #[tokio::test]
+    async fn workspace_scan_captures_nested_files() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("task-root");
+        tokio::fs::create_dir_all(root.join("nested/child"))
+            .await
+            .expect("workspace");
+        tokio::fs::write(root.join("nested/child/output.txt"), b"child output")
+            .await
+            .expect("output");
+        let app = build_router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workspaces")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"root_path": root, "task_id": "task-1"}))
+                            .expect("workspace request"),
+                    ))
+                    .expect("workspace request"),
+            )
+            .await
+            .expect("workspace");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let workspace_id = body_json(response).await["data"]["id"]
+            .as_str()
+            .expect("workspace id")
+            .to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/workspaces/{workspace_id}/scan"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_files":10}"#))
+                    .expect("scan request"),
+            )
+            .await
+            .expect("scan");
+        assert_eq!(response.status(), StatusCode::OK);
+        let scan = body_json(response).await;
+        assert_eq!(scan["data"]["captured_objects"], 1);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/objects?limit=10")
+                    .body(Body::empty())
+                    .expect("objects request"),
+            )
+            .await
+            .expect("objects");
+        assert_eq!(
+            body_json(response).await["data"]["objects"][0]["name"],
+            "nested/child/output.txt"
+        );
     }
 }
