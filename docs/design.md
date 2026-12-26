@@ -79,13 +79,32 @@ For controlled cleanup of generated directories, `POST /path-sweeps` creates a p
 canonical root, exact entry depth, entry type, modification cutoff, size, and plan digest. Apply
 rechecks the root, symlink boundary, entry type, and newest modification time before removing each
 candidate. Changed or missing entries are skipped and counted. An `empty_only` plan can select only
-directories with no children, and apply rechecks that condition again. The DSH helper uses this
-contract for old `.dsh/sessions` entries, while project workspaces remain outside its default target.
+directories with no children, and apply rechecks that condition again. If a model is configured,
+the plan defaults to model gating. Each candidate must receive a low-risk `delete` decision with
+confidence at least 0.98 or it is skipped. Model-gated plans are limited to 200 candidates per
+request. A caller can explicitly set `model_gate=false` for a controlled rule-only maintenance
+window. The DSH helper uses this contract for old `.dsh/sessions` entries, while project
+workspaces remain outside its default target.
 
-## Model review
+## Model actions
 
-When model environment variables are configured, `POST /objects/{id}/ai-review` sends only object
-metadata to an OpenAI-compatible `/v1/chat/completions` endpoint. The response is parsed into a
-small allowlisted structure and stored in `gc_ai_reviews`. It is advisory only. The model cannot
-delete, retain, approve, or promote an object, and the API key is never persisted.
+When model environment variables are configured, `POST /ai-actions/plan` sends bounded object
+metadata and server-computed safety facts to an OpenAI-compatible `/v1/chat/completions` endpoint.
+The response is parsed into an allowlisted action structure and stored in `gc_ai_actions` as a
+`proposed` record. `POST /ai-actions/{id}/apply` or `POST /ai-actions/run` then re-reads the
+object and applies the action only when the stored revision and server policy still match.
+
+The model can propose `delete`, `archive`, `organize`, `promote`, `retain`, or `review`. Archive
+keeps the content in the content-addressed store and requires confidence of at least 0.80 with
+non-high risk. Organize changes only a validated display name and retention class under the same
+quality gate. Delete requires an expired object, no references, no legal hold, no pending
+promotion, low risk, and confidence of at least 0.98. Promotion requires a tool object with stored
+content, low risk, and confidence of at least 0.95. It creates the existing promotion record and
+keeps human approval by default. `AGENT_GC_AI_AUTO_PROMOTE=true` enables automatic approval only
+for that narrow low-risk case.
+
+The old `POST /objects/{id}/ai-review` endpoint remains compatible and advisory. The model never
+gets file contents, arbitrary paths, credentials, or direct filesystem permissions. Every proposed,
+applied, skipped, and failed action is recorded in `gc_events`, and an object revision change
+causes a conflict instead of an unchecked write.
 

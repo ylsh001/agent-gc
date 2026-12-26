@@ -56,6 +56,42 @@ the service. The request sends metadata only and does not change lifecycle state
     Invoke-RestMethod -Method Post `
       -Uri "http://127.0.0.1:18086/objects/$id/ai-review"
 
+## Plan and apply model actions
+
+The action planner asks the configured model for one strict JSON action per bounded object. The
+result is persisted as `proposed`; it does not change the object until it is applied.
+
+    $plan = Invoke-RestMethod -Method Post `
+      -Uri http://127.0.0.1:18086/ai-actions/plan `
+      -ContentType "application/json" `
+      -Body '{"max_objects":50,"policy_version":"gc.ai.v1"}'
+    $actionId = $plan.data.actions[0].id
+    Invoke-RestMethod -Method Post `
+      -Uri "http://127.0.0.1:18086/ai-actions/$actionId/apply" `
+      -ContentType "application/json" -Body '{}'
+
+For an unattended bounded run, use `auto_apply`. The server still applies the same revision,
+reference, legal-hold, expiry, risk, and content checks for every action.
+
+    Invoke-RestMethod -Method Post `
+      -Uri http://127.0.0.1:18086/ai-actions/run `
+      -ContentType "application/json" `
+      -Body '{"max_objects":20,"auto_apply":true}'
+
+The model cannot directly delete paths. A delete action applies only to an expired, unreferenced
+object with no legal hold or pending promotion, low risk, confidence at least `0.98`, and an
+unchanged object revision. Promotion creates the existing promotion record. Automatic promotion
+approval additionally requires `AGENT_GC_AI_AUTO_PROMOTE=true`.
+
+Archive and organize actions require confidence at least `0.80` and a non-high risk. Archive keeps
+the content and organize changes only the validated object name and retention class.
+
+Filesystem path sweeps have a separate `model_gate` option. When model credentials are configured,
+it defaults to `true`, and a candidate is removed only after the model returns a low-risk delete
+decision with confidence at least `0.98`. The server still rechecks the canonical root, entry type,
+modification time, and `empty_only` condition. Set `model_gate=false` only for an intentional
+rule-only sweep.
+
 ## Approve and revoke
 
     Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18086/promotions/$($promotion.data.id)/approve" -ContentType "application/json" -Body '{"expected_revision":1}'

@@ -19,8 +19,9 @@ tool reference. A future adapter will publish the same immutable version through
 Workspace capture is explicit and bounded. Register a task workspace, scan it recursively, or
 submit a precise path observation from a runner when a child process creates a file. External
 directories can be registered as additional workspaces after they pass the allowed-root check.
-The model reviewer receives metadata only and returns an advisory recommendation. Program rules
-still decide retention and deletion.
+The model receives bounded object metadata and proposes a typed lifecycle action. The service
+persists the proposal, rechecks all safety facts at apply time, and records the result. The model
+never receives file contents or unrestricted filesystem access.
 
 ## Run
 
@@ -42,8 +43,9 @@ Configuration:
 | `AGENT_GC_WATCH_INTERVAL_MS` | `10000` | Periodic workspace scan interval, set to `0` to disable |
 | `AGENT_GC_MODEL_BASE_URL` | empty | OpenAI-compatible model base URL |
 | `AGENT_GC_MODEL_API_KEY` | empty | Model API key, supplied only through the process environment |
-| `AGENT_GC_MODEL_NAME` | `gpt-6.3-astra` | Model used by the advisory reviewer |
+| `AGENT_GC_MODEL_NAME` | `gpt-6.3-astra` | Model used by reviews and lifecycle action proposals |
 | `AGENT_GC_MODEL_TIMEOUT_MS` | `60000` | Model request timeout |
+| `AGENT_GC_AI_AUTO_PROMOTE` | `false` | Allow a low-risk, high-confidence model action to approve a tool promotion automatically |
 | `RUST_LOG` | `agent_gc=info,tower_http=info` | Log filter |
 
 ## Endpoints
@@ -55,6 +57,11 @@ GET  /objects
 GET  /objects/{id}
 POST /objects/{id}/seal
 POST /objects/{id}/ai-review
+POST /ai-actions/plan
+POST /ai-actions/run
+GET  /ai-actions
+GET  /ai-actions/{id}
+POST /ai-actions/{id}/apply
 GET  /objects/{id}/content
 POST /objects/{id}/refs
 DELETE /objects/{id}/refs/{ref_id}
@@ -106,9 +113,32 @@ successful objects are left undeleted.
 pwsh -File scripts/stress.ps1 -BaseUrl http://127.0.0.1:18086 -Concurrency 8 -RequestsPerWorker 50
 ```
 
+`ai-actions` is the model-driven lifecycle flow. `POST /ai-actions/plan` asks the configured
+OpenAI-compatible model for proposals for a bounded set of retained objects and stores each
+proposal as `proposed`. `POST /ai-actions/{id}/apply` rechecks the object revision, references,
+legal hold, expiry, pending promotions, tool kind, and action-specific risk before changing state.
+`POST /ai-actions/run` performs the same plan and applies every proposal that passes those checks.
+
+The action policy is deliberately asymmetric. Archive preserves the content and marks the object
+as `archived`, and requires confidence at least `0.80` with non-high risk. Organize can change only
+a validated name and retention class, with the same model quality gate. Delete requires a
+low-risk model result with confidence at least `0.98`, an expired object, no active references,
+no legal hold, no pending promotion, and a retained or eligible state. A changed object revision
+causes a conflict instead of a write. Promotion requires a tool kind, stored content, low risk,
+and confidence at least `0.95`. It creates the normal promotion record. Automatic approval is
+disabled unless `AGENT_GC_AI_AUTO_PROMOTE=true`.
+
+Model reviews remain available through `/objects/{id}/ai-review` for compatibility. They are
+advisory. New automation should use the action flow below so every write is persisted and
+rechecked.
+
 `path-sweeps` is the controlled filesystem cleanup flow. It stores a plan of old files or
 directories, checks the root and current modification time again during apply, and records skipped
-entries. The DSH helper targets only old two-level session directories under `.dsh\sessions`.
+entries. When a model is configured, path plans use model gating by default. Every candidate must
+also receive a low-risk delete decision with confidence at least `0.98`; otherwise it is skipped.
+Model-gated plans are limited to 200 candidates per request to bound model calls.
+Set `model_gate=false` only for a deliberately rule-only maintenance window. The DSH helper targets
+only old two-level session directories under `.dsh\sessions`.
 It never removes the DSH home or a project workspace by itself.
 
 ```powershell
@@ -116,6 +146,7 @@ pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Plan -O
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Apply -PlanId <plan-id>
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target StorageSessions -Mode Plan -OlderThanDays 30
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target Sessions -Depth 1 -EmptyOnly -Mode Plan
+pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target Sessions -RuleOnly -Mode Plan
 ```
 
 The local tool catalogue is deliberately small. It provides a stable target for lifecycle tests,

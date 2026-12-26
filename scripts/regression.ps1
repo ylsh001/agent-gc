@@ -2,7 +2,8 @@
 param(
     [string]$BaseUrl = "http://127.0.0.1:18086",
     [string]$WorkspaceRoot = "",
-    [switch]$ModelReview
+    [switch]$ModelReview,
+    [switch]$ModelActions
 )
 
 $ErrorActionPreference = "Stop"
@@ -137,6 +138,16 @@ if ($ModelReview) {
     $review = Invoke-Api POST "/objects/$reviewId/ai-review"
     Assert-Check ($review.Status -eq 200 -and $review.Json.data.advisory_only) "model review"
     Write-Host "model review ok: $($review.Json.data.review.action) confidence=$($review.Json.data.review.confidence)"
+}
+
+if ($ModelActions) {
+    $actionObjectId = New-TestObject "file" "regression-model-action" $future "model-action-content"
+    $actionPlan = Invoke-Api POST "/ai-actions/plan" @{ max_objects = 1; policy_version = "gc.regression.ai" }
+    Assert-Check ($actionPlan.Status -eq 201 -and $actionPlan.Json.data.actions.Count -eq 1) "model action plan"
+    $action = $actionPlan.Json.data.actions[0]
+    $applied = Invoke-Api POST "/ai-actions/$($action.id)/apply" @{}
+    Assert-Check ($applied.Status -eq 200 -and @("applied", "skipped") -contains $applied.Json.data.state) "model action apply"
+    Write-Host "model action ok: action=$($action.action) state=$($applied.Json.data.state) object=$actionObjectId"
 }
 
 $events = Invoke-Api GET "/events?after=0&limit=500"

@@ -32,6 +32,9 @@ use walkdir::WalkDir;
 const VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 18086;
 const DEFAULT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const AI_DELETE_MIN_CONFIDENCE: f64 = 0.98;
+const AI_PROMOTE_MIN_CONFIDENCE: f64 = 0.95;
+const AI_MUTATION_MIN_CONFIDENCE: f64 = 0.80;
 
 #[derive(Clone)]
 struct AppState {
@@ -41,6 +44,7 @@ struct AppState {
     model: Option<ModelClient>,
     allowed_roots: Vec<PathBuf>,
     watch_interval_ms: u64,
+    ai_auto_promote: bool,
 }
 
 #[derive(Clone)]
@@ -64,6 +68,59 @@ struct ModelReview {
     confidence: f64,
     reason: String,
     suggested_retention: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ModelActionDecision {
+    action: String,
+    confidence: f64,
+    risk: String,
+    reason: String,
+    archive_retention: Option<String>,
+    organization_name: Option<String>,
+    organization_retention: Option<String>,
+    promotion: Option<PromotionProposal>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct PromotionProposal {
+    scope: String,
+    project_id: Option<String>,
+    name: String,
+    version: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ActionSafetyFacts {
+    references: i64,
+    pending_promotions: i64,
+    expired: bool,
+    legal_hold: bool,
+    object_state: String,
+    tool_kind: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AiActionView {
+    id: String,
+    object_id: String,
+    model: String,
+    action: String,
+    confidence: f64,
+    risk: String,
+    reason: String,
+    archive_retention: Option<String>,
+    organization_name: Option<String>,
+    organization_retention: Option<String>,
+    promotion: Option<Value>,
+    policy_version: String,
+    state: String,
+    expected_object_revision: i64,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    applied_at: Option<i64>,
+    revision: i64,
 }
 
 impl BlobStore {
@@ -319,6 +376,18 @@ struct CapturePathRequest {
     process_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AiActionPlanRequest {
+    max_objects: Option<i64>,
+    policy_version: Option<String>,
+    auto_apply: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AiActionApplyRequest {
+    expected_revision: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 struct WorkspaceView {
     id: String,
@@ -365,6 +434,8 @@ struct ObjectView {
     created_at: i64,
     expires_at: Option<i64>,
     revision: i64,
+    workspace_id: Option<String>,
+    source_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -410,6 +481,7 @@ struct PathSweepRequest {
     depth: Option<usize>,
     max_entries: Option<usize>,
     empty_only: Option<bool>,
+    model_gate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -418,6 +490,14 @@ struct PathCandidate {
     kind: String,
     size: u64,
     modified_at: i64,
+    #[serde(default)]
+    model_action: Option<String>,
+    #[serde(default)]
+    model_confidence: Option<f64>,
+    #[serde(default)]
+    model_risk: Option<String>,
+    #[serde(default)]
+    model_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -431,6 +511,7 @@ struct PathSweepView {
     entry_type: String,
     depth: usize,
     empty_only: bool,
+    model_gate: bool,
     plan_digest: String,
     candidate_count: usize,
     candidate_bytes: u64,
@@ -545,6 +626,127 @@ impl ModelClient {
             .ok_or_else(|| ApiError::Model("model response has no message content".into()))?;
         parse_model_review(content)
     }
+
+    async fn propose_action(
+        &self,
+        object: &ObjectView,
+        facts: &ActionSafetyFacts,
+    ) -> Result<ModelActionDecision, ApiError> {
+        let metadata = json!({
+            "object": {
+                "id": object.id,
+                "kind": object.kind,
+                "name": object.name,
+                "scope": object.scope,
+                "size": object.size,
+                "mime": object.mime,
+                "sha256": object.sha256,
+                "retention_class": object.retention_class,
+                "source_task_id": object.source_task_id,
+                "source_attempt_id": object.source_attempt_id,
+                "source_delegation_id": object.source_delegation_id,
+                "project_id": object.project_id,
+                "manifest_ref": object.manifest_ref,
+                "created_at": object.created_at,
+                "expires_at": object.expires_at,
+                "revision": object.revision,
+                "workspace_id": object.workspace_id,
+                "source_path": object.source_path
+            },
+            "safety_facts": facts
+        });
+        let system = "You propose one lifecycle action for an AI task artifact. Use only the supplied metadata and safety facts. Never invent contents or permissions. Return exactly one JSON object. action must be delete, archive, organize, promote, retain, or review. confidence must be 0 to 1. risk must be low, medium, or high. reason must be concise. archive_retention and organization_retention may be cache, failed, completed, candidate, or archived. organization_name must be a safe relative name without '..'. promotion must be an object with scope user, project, or platform, optional project_id, name, and version, or null. A delete proposal is only a recommendation and the server will enforce expiry, references, legal hold, pending promotion, risk, and confidence checks.";
+        let response = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0,
+                "max_tokens": 500,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": metadata.to_string()}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|err| ApiError::Model(format!("model request failed: {err}")))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|err| ApiError::Model(format!("invalid model response: {err}")))?;
+        if !status.is_success() {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("model provider returned an error");
+            return Err(ApiError::Model(format!(
+                "model provider {status}: {message}"
+            )));
+        }
+        let content = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Model("model response has no message content".into()))?;
+        parse_model_action(content)
+    }
+
+    async fn propose_path_action(
+        &self,
+        candidate: &PathCandidate,
+    ) -> Result<ModelActionDecision, ApiError> {
+        let metadata = json!({
+            "target_type": "filesystem_path",
+            "path_name": FsPath::new(&candidate.path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("unknown"),
+            "kind": candidate.kind,
+            "size": candidate.size,
+            "modified_at": candidate.modified_at,
+            "empty_only": candidate.kind == "directory" && candidate.size == 0
+        });
+        let system = "You review one bounded filesystem cleanup candidate. Use only the supplied path metadata. You do not have file contents or permission to execute anything. Return exactly one JSON object with action delete, retain, or review, confidence from 0 to 1, risk low, medium, or high, and a concise reason. Only a low-risk delete with confidence at least 0.98 is eligible for server-side deletion. Never invent that a path is disposable.";
+        let response = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&json!({
+                "model": self.model,
+                "temperature": 0,
+                "max_tokens": 300,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": metadata.to_string()}
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|err| ApiError::Model(format!("model request failed: {err}")))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|err| ApiError::Model(format!("invalid model response: {err}")))?;
+        if !status.is_success() {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("model provider returned an error");
+            return Err(ApiError::Model(format!(
+                "model provider {status}: {message}"
+            )));
+        }
+        let content = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Model("model response has no message content".into()))?;
+        parse_model_action(content)
+    }
 }
 
 fn parse_model_review(content: &str) -> Result<ModelReview, ApiError> {
@@ -595,6 +797,107 @@ fn parse_model_review(content: &str) -> Result<ModelReview, ApiError> {
     })
 }
 
+fn parse_model_action(content: &str) -> Result<ModelActionDecision, ApiError> {
+    let trimmed = content.trim();
+    let json_text = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|text| text.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let start = json_text
+        .find('{')
+        .ok_or_else(|| ApiError::Model("model did not return JSON".into()))?;
+    let end = json_text
+        .rfind('}')
+        .ok_or_else(|| ApiError::Model("model did not return complete JSON".into()))?;
+    let value: Value = serde_json::from_str(&json_text[start..=end])
+        .map_err(|err| ApiError::Model(format!("model JSON parse failed: {err}")))?;
+    let action = value
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::Model("model action is missing".into()))?;
+    let action = match action {
+        "purge" => "delete",
+        "keep" => "retain",
+        value
+            if matches!(
+                value,
+                "delete" | "archive" | "organize" | "promote" | "retain" | "review"
+            ) =>
+        {
+            value
+        }
+        _ => return Err(ApiError::Model("model action is invalid".into())),
+    };
+    let confidence = value
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let risk = value
+        .get("risk")
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "low" | "medium" | "high"))
+        .unwrap_or("high")
+        .to_string();
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("no reason supplied")
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    let valid_retention = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "cache" | "failed" | "completed" | "candidate" | "archived"
+                )
+            })
+            .map(str::to_string)
+    };
+    let organization_name = value
+        .get("organization_name")
+        .and_then(Value::as_str)
+        .filter(|value| valid_name(value))
+        .map(|value| value.chars().take(160).collect::<String>());
+    let promotion = value.get("promotion").and_then(|value| {
+        let scope = value.get("scope").and_then(Value::as_str)?;
+        let name = value.get("name").and_then(Value::as_str)?;
+        let version = value.get("version").and_then(Value::as_str)?;
+        if !valid_scope(scope)
+            || !valid_name(name)
+            || version.trim().is_empty()
+            || version.len() > 80
+        {
+            return None;
+        }
+        Some(PromotionProposal {
+            scope: scope.to_string(),
+            project_id: value
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            name: name.to_string(),
+            version: version.to_string(),
+        })
+    });
+    Ok(ModelActionDecision {
+        action: action.to_string(),
+        confidence,
+        risk,
+        reason,
+        archive_retention: valid_retention("archive_retention"),
+        organization_name,
+        organization_retention: valid_retention("organization_retention"),
+        promotion,
+    })
+}
+
 fn object_from_row(row: &SqliteRow) -> ObjectView {
     ObjectView {
         id: row.get("id"),
@@ -616,6 +919,34 @@ fn object_from_row(row: &SqliteRow) -> ObjectView {
         legal_hold: row.get::<i64, _>("legal_hold") != 0,
         created_at: row.get("created_at"),
         expires_at: row.get("expires_at"),
+        revision: row.get("revision"),
+        workspace_id: row.get("workspace_id"),
+        source_path: row.get("source_path"),
+    }
+}
+
+fn ai_action_from_row(row: &SqliteRow) -> AiActionView {
+    AiActionView {
+        id: row.get("id"),
+        object_id: row.get("object_id"),
+        model: row.get("model"),
+        action: row.get("action"),
+        confidence: row.get("confidence"),
+        risk: row.get("risk"),
+        reason: row.get("reason"),
+        archive_retention: row.get("archive_retention"),
+        organization_name: row.get("organization_name"),
+        organization_retention: row.get("organization_retention"),
+        promotion: row
+            .get::<Option<String>, _>("promotion_json")
+            .and_then(|value| serde_json::from_str(&value).ok()),
+        policy_version: row.get("policy_version"),
+        state: row.get("state"),
+        expected_object_revision: row.get("expected_object_revision"),
+        error: row.get("error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+        applied_at: row.get("applied_at"),
         revision: row.get("revision"),
     }
 }
@@ -935,9 +1266,11 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "module": "agent-gc",
         "version": VERSION,
         "description": "AI task artifact cleanup and tool promotion",
-        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture"],
+        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture", "model-actions"],
         "model_review": state.model.is_some(),
-        "routes": ["/objects", "/workspaces", "/promotions", "/sweeps", "/events"]
+        "model_actions": state.model.is_some(),
+        "ai_auto_promote": state.ai_auto_promote,
+        "routes": ["/objects", "/workspaces", "/promotions", "/ai-actions", "/sweeps", "/events"]
     }))
 }
 
@@ -1110,6 +1443,467 @@ async fn ai_review(
             "review": review,
             "advisory_only": true
         }
+    })))
+}
+
+async fn action_safety_facts(
+    state: &AppState,
+    object: &ObjectView,
+) -> Result<ActionSafetyFacts, ApiError> {
+    let references: i64 = sqlx::query("SELECT COUNT(*) AS count FROM gc_refs WHERE object_id = ?")
+        .bind(&object.id)
+        .fetch_one(&state.db)
+        .await?
+        .get("count");
+    let pending_promotions: i64 = sqlx::query(
+        "SELECT COUNT(*) AS count FROM gc_promotions WHERE object_id = ? AND state = 'approval_required'",
+    )
+    .bind(&object.id)
+    .fetch_one(&state.db)
+    .await?
+    .get("count");
+    Ok(ActionSafetyFacts {
+        references,
+        pending_promotions,
+        expired: object
+            .expires_at
+            .map(|value| value <= now())
+            .unwrap_or(false),
+        legal_hold: object.legal_hold,
+        object_state: object.state.clone(),
+        tool_kind: tool_kind(&object.kind),
+    })
+}
+
+async fn finish_ai_action(
+    state: &AppState,
+    id: &str,
+    next_state: &str,
+    error: Option<&str>,
+) -> Result<AiActionView, ApiError> {
+    let timestamp = now();
+    let row = sqlx::query("SELECT object_id FROM gc_ai_actions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("AI action not found".into()))?;
+    let object_id: String = row.get("object_id");
+    sqlx::query("UPDATE gc_ai_actions SET state = ?, error = ?, updated_at = ?, applied_at = ?, revision = revision + 1 WHERE id = ? AND state = 'proposed'")
+        .bind(next_state)
+        .bind(error)
+        .bind(timestamp)
+        .bind(if next_state == "applied" { Some(timestamp) } else { None })
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES (?, ?, ?, ?)")
+        .bind(format!("ai_action.{next_state}"))
+        .bind(&object_id)
+        .bind(json!({"action_id": id, "error": error}).to_string())
+        .bind(timestamp)
+        .execute(&state.db)
+        .await?;
+    let row = sqlx::query("SELECT * FROM gc_ai_actions WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(ai_action_from_row(&row))
+}
+
+async fn create_ai_promotion(
+    state: &AppState,
+    action_id: &str,
+    action: &AiActionView,
+    object: &ObjectView,
+    proposal: &PromotionProposal,
+) -> Result<Value, ApiError> {
+    if proposal.scope == "project" && proposal.project_id.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::BadRequest(
+            "project promotion requires project_id".into(),
+        ));
+    }
+    let actor_id = format!("model:{}", action.model);
+    let idempotency_key = format!("ai-action:{action_id}");
+    if let Some(row) =
+        sqlx::query("SELECT * FROM gc_promotions WHERE actor_id = ? AND idempotency_key = ?")
+            .bind(&actor_id)
+            .bind(&idempotency_key)
+            .fetch_optional(&state.db)
+            .await?
+    {
+        return Ok(json!(promotion_from_row(&row)));
+    }
+    let promotion_id = format!("gcprom_{}", Uuid::new_v4().simple());
+    let timestamp = now();
+    let mut tx = state.db.begin().await?;
+    sqlx::query("INSERT INTO gc_promotions(id, object_id, target, scope, project_id, name, version, state, actor_id, idempotency_key, expected_object_revision, created_at, updated_at, revision) VALUES (?, ?, 'local_tool_registry', ?, ?, ?, ?, 'approval_required', ?, ?, ?, ?, ?, 1)")
+        .bind(&promotion_id)
+        .bind(&object.id)
+        .bind(&proposal.scope)
+        .bind(&proposal.project_id)
+        .bind(&proposal.name)
+        .bind(&proposal.version)
+        .bind(&actor_id)
+        .bind(&idempotency_key)
+        .bind(object.revision)
+        .bind(timestamp)
+        .bind(timestamp)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO gc_events(event_type, object_id, promotion_id, payload_json, created_at) VALUES ('promotion.requested', ?, ?, ?, ?)")
+        .bind(&object.id)
+        .bind(&promotion_id)
+        .bind(json!({"scope": proposal.scope, "name": proposal.name, "version": proposal.version, "source": "ai_action"}).to_string())
+        .bind(timestamp)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    if state.ai_auto_promote
+        && action.confidence >= AI_PROMOTE_MIN_CONFIDENCE
+        && action.risk == "low"
+    {
+        let tool_ref = format!("agent-gc://tools/{}/{}", proposal.name, proposal.version);
+        let approver = format!("model:{}", action.model);
+        let mut tx = state.db.begin().await?;
+        sqlx::query("UPDATE gc_promotions SET state = 'promoted', tool_ref = ?, approved_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND state = 'approval_required'")
+            .bind(&tool_ref)
+            .bind(&approver)
+            .bind(timestamp)
+            .bind(&promotion_id)
+            .execute(&mut *tx)
+            .await?;
+        let changed = sqlx::query("UPDATE gc_objects SET state = 'promoted', expires_at = NULL, revision = revision + 1 WHERE id = ? AND revision = ? AND state IN ('retained', 'eligible')")
+            .bind(&object.id)
+            .bind(object.revision)
+            .execute(&mut *tx)
+            .await?;
+        if changed.rows_affected() != 1 {
+            return Err(ApiError::Conflict(
+                "object changed before automatic promotion".into(),
+            ));
+        }
+        sqlx::query("INSERT INTO gc_events(event_type, object_id, promotion_id, payload_json, created_at) VALUES ('promotion.approved', ?, ?, ?, ?)")
+            .bind(&object.id)
+            .bind(&promotion_id)
+            .bind(json!({"approved_by": approver, "tool_ref": tool_ref, "source": "ai_action"}).to_string())
+            .bind(timestamp)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    let row = sqlx::query("SELECT * FROM gc_promotions WHERE id = ?")
+        .bind(&promotion_id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(json!(promotion_from_row(&row)))
+}
+
+async fn apply_ai_action_by_id(
+    state: &AppState,
+    id: &str,
+    expected_object_revision: Option<i64>,
+) -> Result<Value, ApiError> {
+    let action_row = sqlx::query("SELECT * FROM gc_ai_actions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("AI action not found".into()))?;
+    let action = ai_action_from_row(&action_row);
+    if action.state != "proposed" {
+        return Ok(json!(action));
+    }
+    if expected_object_revision.is_some_and(|value| value != action.expected_object_revision) {
+        return Err(ApiError::Conflict(
+            "AI action object revision changed".into(),
+        ));
+    }
+    let object_row = sqlx::query("SELECT * FROM gc_objects WHERE id = ?")
+        .bind(&action.object_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("action object not found".into()))?;
+    let object = object_from_row(&object_row);
+    if object.revision != action.expected_object_revision {
+        return Err(ApiError::Conflict(
+            "AI action object revision changed".into(),
+        ));
+    }
+    let facts = action_safety_facts(state, &object).await?;
+    let unsafe_reason = |reason: &'static str| async move {
+        let view = finish_ai_action(state, id, "skipped", Some(reason)).await?;
+        Ok::<Value, ApiError>(json!(view))
+    };
+    match action.action.as_str() {
+        "delete" => {
+            if action.confidence < AI_DELETE_MIN_CONFIDENCE {
+                return unsafe_reason("delete requires confidence >= 0.98").await;
+            }
+            if action.risk != "low" {
+                return unsafe_reason("delete requires low model risk").await;
+            }
+            if !facts.expired {
+                return unsafe_reason("delete requires an expired object").await;
+            }
+            if facts.references > 0 {
+                return unsafe_reason("delete blocked by active references").await;
+            }
+            if facts.legal_hold {
+                return unsafe_reason("delete blocked by legal hold").await;
+            }
+            if facts.pending_promotions > 0 {
+                return unsafe_reason("delete blocked by pending promotion").await;
+            }
+            if !matches!(object.state.as_str(), "retained" | "eligible") {
+                return unsafe_reason("delete requires a retained or eligible object").await;
+            }
+            let mut tx = state.db.begin().await?;
+            let changed = sqlx::query("UPDATE gc_objects SET state = 'purging', revision = revision + 1 WHERE id = ? AND revision = ? AND state IN ('retained', 'eligible')")
+                .bind(&object.id)
+                .bind(object.revision)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if changed != 1 {
+                return Err(ApiError::Conflict("object changed before delete".into()));
+            }
+            sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES ('object.purge_started', ?, ?, ?)")
+                .bind(&object.id)
+                .bind(json!({"source": "ai_action", "action_id": id}).to_string())
+                .bind(now())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            let shared_count: i64 = if let Some(storage_ref) = object.storage_ref.as_deref() {
+                sqlx::query("SELECT COUNT(*) AS count FROM gc_objects WHERE storage_ref = ? AND state != 'deleted'")
+                    .bind(storage_ref)
+                    .fetch_one(&state.db)
+                    .await?
+                    .get("count")
+            } else {
+                0
+            };
+            if shared_count <= 1 {
+                state.blobs.remove(object.storage_ref.as_deref()).await?;
+            }
+            sqlx::query("UPDATE gc_objects SET state = 'deleted', revision = revision + 1 WHERE id = ? AND state = 'purging'")
+                .bind(&object.id)
+                .execute(&state.db)
+                .await?;
+            sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES ('object.deleted', ?, ?, ?)")
+                .bind(&object.id)
+                .bind(json!({"source": "ai_action", "action_id": id}).to_string())
+                .bind(now())
+                .execute(&state.db)
+                .await?;
+            Ok(json!(finish_ai_action(state, id, "applied", None).await?))
+        }
+        "archive" => {
+            if action.confidence < AI_MUTATION_MIN_CONFIDENCE || action.risk == "high" {
+                return unsafe_reason("archive requires confidence >= 0.80 and non-high risk")
+                    .await;
+            }
+            if !matches!(object.state.as_str(), "retained" | "eligible") {
+                return unsafe_reason("archive requires a retained or eligible object").await;
+            }
+            let retention = action.archive_retention.as_deref().unwrap_or("archived");
+            if !matches!(
+                retention,
+                "cache" | "failed" | "completed" | "candidate" | "archived"
+            ) {
+                return unsafe_reason("invalid archive retention").await;
+            }
+            let changed = sqlx::query("UPDATE gc_objects SET state = 'archived', retention_class = ?, expires_at = NULL, revision = revision + 1 WHERE id = ? AND revision = ?")
+                .bind(retention)
+                .bind(&object.id)
+                .bind(object.revision)
+                .execute(&state.db)
+                .await?
+                .rows_affected();
+            if changed != 1 {
+                return Err(ApiError::Conflict("object changed before archive".into()));
+            }
+            Ok(json!(finish_ai_action(state, id, "applied", None).await?))
+        }
+        "organize" => {
+            if action.confidence < AI_MUTATION_MIN_CONFIDENCE || action.risk == "high" {
+                return unsafe_reason("organize requires confidence >= 0.80 and non-high risk")
+                    .await;
+            }
+            if !matches!(object.state.as_str(), "retained" | "eligible" | "archived") {
+                return unsafe_reason("organize requires a retained, eligible, or archived object")
+                    .await;
+            }
+            let name = action.organization_name.as_deref().unwrap_or(&object.name);
+            if !valid_name(name) {
+                return unsafe_reason("organization name is not safe").await;
+            }
+            let retention = action
+                .organization_retention
+                .as_deref()
+                .unwrap_or(&object.retention_class);
+            if !matches!(
+                retention,
+                "cache" | "failed" | "completed" | "candidate" | "archived"
+            ) {
+                return unsafe_reason("invalid organization retention").await;
+            }
+            let changed = sqlx::query("UPDATE gc_objects SET name = ?, retention_class = ?, revision = revision + 1 WHERE id = ? AND revision = ?")
+                .bind(name)
+                .bind(retention)
+                .bind(&object.id)
+                .bind(object.revision)
+                .execute(&state.db)
+                .await?
+                .rows_affected();
+            if changed != 1 {
+                return Err(ApiError::Conflict(
+                    "object changed before organization".into(),
+                ));
+            }
+            Ok(json!(finish_ai_action(state, id, "applied", None).await?))
+        }
+        "promote" => {
+            if !facts.tool_kind {
+                return unsafe_reason("only tool objects can be promoted").await;
+            }
+            if object.storage_ref.is_none() {
+                return unsafe_reason("tool promotion requires stored content").await;
+            }
+            if action.confidence < AI_PROMOTE_MIN_CONFIDENCE || action.risk != "low" {
+                return unsafe_reason("promotion requires low risk and confidence >= 0.95").await;
+            }
+            let Some(proposal_value) = action.promotion.as_ref() else {
+                return unsafe_reason("promotion proposal is incomplete").await;
+            };
+            let proposal: PromotionProposal = serde_json::from_value(proposal_value.clone())
+                .map_err(|_| ApiError::BadRequest("promotion proposal is invalid".into()))?;
+            let promotion = create_ai_promotion(state, id, &action, &object, &proposal).await?;
+            let view = finish_ai_action(state, id, "applied", None).await?;
+            Ok(json!({"action": view, "promotion": promotion}))
+        }
+        _ => unsafe_reason("model retained or deferred this object").await,
+    }
+}
+
+async fn ai_action_plan(
+    State(state): State<AppState>,
+    Json(request): Json<AiActionPlanRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let model = state
+        .model
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("model integration is disabled".into()))?;
+    let limit = request.max_objects.unwrap_or(50).clamp(1, 200);
+    let policy_version = request.policy_version.unwrap_or_else(|| "gc.ai.v1".into());
+    let plan_id = format!("gcaiplan_{}", Uuid::new_v4().simple());
+    let rows = sqlx::query("SELECT * FROM gc_objects WHERE state IN ('retained', 'eligible') ORDER BY created_at ASC LIMIT ?")
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?;
+    let mut actions = Vec::new();
+    for row in rows {
+        let object = object_from_row(&row);
+        let facts = action_safety_facts(&state, &object).await?;
+        let decision = model.propose_action(&object, &facts).await?;
+        let action_id = format!("gcaction_{}", Uuid::new_v4().simple());
+        let timestamp = now();
+        let promotion_json = decision
+            .promotion
+            .as_ref()
+            .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "{}".into()));
+        sqlx::query("INSERT INTO gc_ai_actions(id, object_id, model, action, confidence, risk, reason, archive_retention, organization_name, organization_retention, promotion_json, policy_version, state, expected_object_revision, idempotency_key, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, 1)")
+            .bind(&action_id)
+            .bind(&object.id)
+            .bind(&model.model)
+            .bind(&decision.action)
+            .bind(decision.confidence)
+            .bind(&decision.risk)
+            .bind(&decision.reason)
+            .bind(&decision.archive_retention)
+            .bind(&decision.organization_name)
+            .bind(&decision.organization_retention)
+            .bind(promotion_json)
+            .bind(&policy_version)
+            .bind(object.revision)
+            .bind(format!("{plan_id}:{}", object.id))
+            .bind(timestamp)
+            .bind(timestamp)
+            .execute(&state.db)
+            .await?;
+        let action_row = sqlx::query("SELECT * FROM gc_ai_actions WHERE id = ?")
+            .bind(&action_id)
+            .fetch_one(&state.db)
+            .await?;
+        let view = ai_action_from_row(&action_row);
+        sqlx::query("INSERT INTO gc_events(event_type, object_id, payload_json, created_at) VALUES ('ai_action.proposed', ?, ?, ?)")
+            .bind(&object.id)
+            .bind(json!({"action_id": action_id, "plan_id": plan_id, "action": view.action, "confidence": view.confidence}).to_string())
+            .bind(timestamp)
+            .execute(&state.db)
+            .await?;
+        if request.auto_apply.unwrap_or(false) {
+            actions.push(apply_ai_action_by_id(&state, &action_id, None).await?);
+        } else {
+            actions.push(json!(view));
+        }
+    }
+    let status = if request.auto_apply.unwrap_or(false) {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((
+        status,
+        Json(
+            json!({"ok": true, "data": {"plan_id": plan_id, "auto_apply": request.auto_apply.unwrap_or(false), "actions": actions}}),
+        ),
+    ))
+}
+
+async fn ai_action_apply(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AiActionApplyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "ok": true,
+        "data": apply_ai_action_by_id(&state, &id, request.expected_revision).await?
+    })))
+}
+
+async fn get_ai_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let row = sqlx::query("SELECT * FROM gc_ai_actions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("AI action not found".into()))?;
+    Ok(Json(json!({"ok": true, "data": ai_action_from_row(&row)})))
+}
+
+async fn list_ai_actions(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let rows = if let Some(state_filter) = query.state {
+        sqlx::query("SELECT * FROM gc_ai_actions WHERE state = ? ORDER BY created_at DESC LIMIT ?")
+            .bind(state_filter)
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await?
+    } else {
+        sqlx::query("SELECT * FROM gc_ai_actions ORDER BY created_at DESC LIMIT ?")
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await?
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "data": {"actions": rows.iter().map(ai_action_from_row).collect::<Vec<_>>()}
     })))
 }
 
@@ -1541,6 +2335,7 @@ fn path_sweep_from_row(row: &SqliteRow, candidate_count: usize) -> PathSweepView
         entry_type: row.get("entry_type"),
         depth: row.get::<i64, _>("depth") as usize,
         empty_only: row.get::<i64, _>("empty_only") != 0,
+        model_gate: row.get::<i64, _>("model_gate") != 0,
         plan_digest: row.get("plan_digest"),
         candidate_count,
         candidate_bytes: row.get::<i64, _>("candidate_bytes") as u64,
@@ -1667,6 +2462,10 @@ async fn path_sweep(
                         kind: kind.to_string(),
                         size,
                         modified_at,
+                        model_action: None,
+                        model_confidence: None,
+                        model_risk: None,
+                        model_reason: None,
                     });
                     if candidates.len() >= max_entries {
                         break;
@@ -1674,13 +2473,32 @@ async fn path_sweep(
                 }
             }
             candidates.sort_by(|left, right| left.path.cmp(&right.path));
+            let model_gate = request.model_gate.unwrap_or(state.model.is_some());
+            if model_gate && candidates.len() > 200 {
+                return Err(ApiError::BadRequest(
+                    "model-gated path sweeps are limited to 200 candidates".into(),
+                ));
+            }
+            if model_gate {
+                let model = state
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| ApiError::Unavailable("model integration is disabled".into()))?;
+                for candidate in &mut candidates {
+                    let decision = model.propose_path_action(candidate).await?;
+                    candidate.model_action = Some(decision.action);
+                    candidate.model_confidence = Some(decision.confidence);
+                    candidate.model_risk = Some(decision.risk);
+                    candidate.model_reason = Some(decision.reason);
+                }
+            }
             let candidate_json = serde_json::to_string(&candidates)
                 .map_err(|err| ApiError::Internal(err.to_string()))?;
             let digest = hex::encode(Sha256::digest(candidate_json.as_bytes()));
             let id = format!("gcpath_{}", Uuid::new_v4().simple());
             let created_at = now();
             let candidate_bytes: u64 = candidates.iter().map(|candidate| candidate.size).sum();
-            sqlx::query("INSERT INTO gc_path_sweeps(id, root_path, mode, state, policy_version, cutoff_at, entry_type, depth, empty_only, plan_digest, candidate_paths_json, candidate_count, candidate_bytes, created_at) VALUES (?, ?, 'plan', 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            sqlx::query("INSERT INTO gc_path_sweeps(id, root_path, mode, state, policy_version, cutoff_at, entry_type, depth, empty_only, model_gate, plan_digest, candidate_paths_json, candidate_count, candidate_bytes, created_at) VALUES (?, ?, 'plan', 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&id)
                 .bind(root.to_string_lossy().to_string())
                 .bind(request.policy_version.as_deref().unwrap_or("gc.path.v1"))
@@ -1688,6 +2506,7 @@ async fn path_sweep(
                 .bind(entry_type)
                 .bind(i64::try_from(depth).map_err(|_| ApiError::BadRequest("depth is too large".into()))?)
                 .bind(if empty_only { 1_i64 } else { 0_i64 })
+                .bind(if model_gate { 1_i64 } else { 0_i64 })
                 .bind(&digest)
                 .bind(candidate_json)
                 .bind(i64::try_from(candidates.len()).map_err(|_| ApiError::Internal("candidate count overflow".into()))?)
@@ -1696,7 +2515,7 @@ async fn path_sweep(
                 .execute(&state.db)
                 .await?;
             sqlx::query("INSERT INTO gc_events(event_type, payload_json, created_at) VALUES ('path.sweep_planned', ?, ?)")
-                .bind(json!({"sweep_id": id, "root_path": root, "candidate_count": candidates.len()}).to_string())
+                .bind(json!({"sweep_id": id, "root_path": root, "candidate_count": candidates.len(), "model_gate": model_gate}).to_string())
                 .bind(created_at)
                 .execute(&state.db)
                 .await?;
@@ -1728,6 +2547,7 @@ async fn path_sweep(
             let root = cleanup_root(&state, row.get::<String, _>("root_path").as_str())?;
             let cutoff_at: i64 = row.get("cutoff_at");
             let empty_only: bool = row.get::<i64, _>("empty_only") != 0;
+            let model_gate: bool = row.get::<i64, _>("model_gate") != 0;
             let candidates: Vec<PathCandidate> =
                 serde_json::from_str(row.get::<String, _>("candidate_paths_json").as_str())
                     .map_err(|err| ApiError::Internal(err.to_string()))?;
@@ -1767,6 +2587,14 @@ async fn path_sweep(
                         .map_err(ApiError::io)?
                         .next()
                         .is_some()
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if model_gate
+                    && (candidate.model_action.as_deref() != Some("delete")
+                        || candidate.model_confidence.unwrap_or(0.0) < AI_DELETE_MIN_CONFIDENCE
+                        || candidate.model_risk.as_deref() != Some("low"))
                 {
                     skipped += 1;
                     continue;
@@ -1893,6 +2721,11 @@ fn build_router(state: AppState) -> Router {
         .route("/workspaces/{id}", get(get_workspace))
         .route("/workspaces/{id}/scan", post(scan_workspace))
         .route("/workspaces/{id}/capture", post(capture_path))
+        .route("/ai-actions", get(list_ai_actions))
+        .route("/ai-actions/plan", post(ai_action_plan))
+        .route("/ai-actions/run", post(ai_action_plan))
+        .route("/ai-actions/{id}", get(get_ai_action))
+        .route("/ai-actions/{id}/apply", post(ai_action_apply))
         .route("/sweeps", post(sweep))
         .route("/sweeps/{id}", get(get_sweep))
         .route("/path-sweeps", post(path_sweep))
@@ -1964,6 +2797,9 @@ async fn init_state() -> Result<AppState, ApiError> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(10_000);
+    let ai_auto_promote = env::var("AGENT_GC_AI_AUTO_PROMOTE")
+        .ok()
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"));
     Ok(AppState {
         db,
         blobs,
@@ -1971,6 +2807,7 @@ async fn init_state() -> Result<AppState, ApiError> {
         model,
         allowed_roots,
         watch_interval_ms,
+        ai_auto_promote,
     })
 }
 
@@ -2072,6 +2909,7 @@ mod tests {
                 model: None,
                 allowed_roots: vec![],
                 watch_interval_ms: 0,
+                ai_auto_promote: false,
             },
             dir,
         )
@@ -2468,6 +3306,282 @@ mod tests {
         assert_eq!(review.suggested_retention, None);
     }
 
+    #[test]
+    fn parses_strict_model_action_and_defaults_unknown_risk_to_high() {
+        let action = parse_model_action(
+            "```json\n{\"action\":\"archive\",\"confidence\":1.4,\"reason\":\"keep a recoverable copy\",\"risk\":\"unknown\",\"archive_retention\":\"archived\"}\n```",
+        )
+        .expect("action");
+        assert_eq!(action.action, "archive");
+        assert_eq!(action.confidence, 1.0);
+        assert_eq!(action.risk, "high");
+        assert_eq!(action.archive_retention.as_deref(), Some("archived"));
+    }
+
+    #[tokio::test]
+    async fn ai_delete_requires_expiry_and_applies_only_after_recheck() {
+        let (state, _dir) = test_state().await;
+        let app = build_router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/objects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "kind": "cache",
+                            "name": "model-delete",
+                            "content_base64": base64::engine::general_purpose::STANDARD.encode("delete-me"),
+                            "expires_at": now() + 3600
+                        }))
+                        .expect("request"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("register");
+        let object_id = body_json(response).await["data"]["id"]
+            .as_str()
+            .expect("object id")
+            .to_string();
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/objects/{object_id}/seal"))
+                    .body(Body::empty())
+                    .expect("seal"),
+            )
+            .await
+            .expect("seal");
+        let object = sqlx::query("SELECT revision FROM gc_objects WHERE id = ?")
+            .bind(&object_id)
+            .fetch_one(&state.db)
+            .await
+            .expect("object")
+            .get::<i64, _>("revision");
+        sqlx::query("INSERT INTO gc_ai_actions(id, object_id, model, action, confidence, risk, reason, policy_version, state, expected_object_revision, idempotency_key, created_at, updated_at, revision) VALUES ('gcaction_test_delete', ?, 'test-model', 'delete', 0.99, 'low', 'model test', 'gc.ai.test', 'proposed', ?, 'test-delete', ?, ?, 1)")
+            .bind(&object_id)
+            .bind(object)
+            .bind(now())
+            .bind(now())
+            .execute(&state.db)
+            .await
+            .expect("action");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ai-actions/gcaction_test_delete/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("apply"),
+            )
+            .await
+            .expect("apply");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["data"]["state"], "skipped");
+
+        sqlx::query("UPDATE gc_objects SET expires_at = 0, revision = revision + 1 WHERE id = ?")
+            .bind(&object_id)
+            .execute(&state.db)
+            .await
+            .expect("expire");
+        let object = sqlx::query("SELECT revision FROM gc_objects WHERE id = ?")
+            .bind(&object_id)
+            .fetch_one(&state.db)
+            .await
+            .expect("object")
+            .get::<i64, _>("revision");
+        sqlx::query("INSERT INTO gc_ai_actions(id, object_id, model, action, confidence, risk, reason, policy_version, state, expected_object_revision, idempotency_key, created_at, updated_at, revision) VALUES ('gcaction_test_delete2', ?, 'test-model', 'delete', 0.99, 'low', 'model test', 'gc.ai.test', 'proposed', ?, 'test-delete-2', ?, ?, 1)")
+            .bind(&object_id)
+            .bind(object)
+            .bind(now())
+            .bind(now())
+            .execute(&state.db)
+            .await
+            .expect("action");
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ai-actions/gcaction_test_delete2/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("apply"),
+            )
+            .await
+            .expect("apply");
+        assert_eq!(body_json(response).await["data"]["state"], "applied");
+        let state_value = sqlx::query("SELECT state FROM gc_objects WHERE id = ?")
+            .bind(&object_id)
+            .fetch_one(&state.db)
+            .await
+            .expect("object")
+            .get::<String, _>("state");
+        assert_eq!(state_value, "deleted");
+    }
+
+    #[tokio::test]
+    async fn ai_archive_and_organize_preserve_object_content() {
+        let (state, _dir) = test_state().await;
+        let response = register_test_object(&state, "archive-me", now() + 3600).await;
+        let object_id = response["data"]["id"].as_str().unwrap().to_string();
+        let object = sqlx::query("SELECT revision FROM gc_objects WHERE id = ?")
+            .bind(&object_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+            .get::<i64, _>("revision");
+        sqlx::query("INSERT INTO gc_ai_actions(id, object_id, model, action, confidence, risk, reason, archive_retention, policy_version, state, expected_object_revision, idempotency_key, created_at, updated_at, revision) VALUES ('gcaction_test_archive', ?, 'test-model', 'archive', 0.8, 'medium', 'preserve', 'archived', 'gc.ai.test', 'proposed', ?, 'test-archive', ?, ?, 1)")
+            .bind(&object_id)
+            .bind(object)
+            .bind(now())
+            .bind(now())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ai-actions/gcaction_test_archive/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(response).await["data"]["state"], "applied");
+        let object =
+            sqlx::query("SELECT state, retention_class, storage_ref FROM gc_objects WHERE id = ?")
+                .bind(&object_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(object.get::<String, _>("state"), "archived");
+        assert_eq!(object.get::<String, _>("retention_class"), "archived");
+        assert!(object.get::<Option<String>, _>("storage_ref").is_some());
+    }
+
+    #[tokio::test]
+    async fn ai_action_plan_uses_openai_compatible_model_and_persists_proposal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener");
+        let address = listener.local_addr().expect("mock address");
+        let model_content = json!({
+            "action": "archive",
+            "confidence": 0.91,
+            "risk": "low",
+            "reason": "keep a recoverable copy",
+            "archive_retention": "archived"
+        })
+        .to_string();
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let model_content = model_content.clone();
+                async move {
+                    Json(json!({
+                        "choices": [{"message": {"content": model_content}}]
+                    }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("mock server");
+        });
+        let (mut state, _dir) = test_state().await;
+        state.model = Some(ModelClient {
+            http: HttpClient::new(),
+            base_url: format!("http://{}", address),
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+        });
+        let object = register_test_object(&state, "model-plan", now() + 3600).await;
+        let app = build_router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/ai-actions/plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_objects":1}"#))
+                    .expect("plan"),
+            )
+            .await
+            .expect("plan");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["actions"][0]["action"], "archive");
+        assert_eq!(body["data"]["actions"][0]["state"], "proposed");
+        let action_id = body["data"]["actions"][0]["id"]
+            .as_str()
+            .expect("action id");
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/ai-actions/{action_id}/apply"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("apply"),
+            )
+            .await
+            .expect("apply");
+        assert_eq!(body_json(response).await["data"]["state"], "applied");
+        let state_value = sqlx::query("SELECT state FROM gc_objects WHERE id = ?")
+            .bind(object["data"]["id"].as_str().unwrap())
+            .fetch_one(&state.db)
+            .await
+            .expect("object")
+            .get::<String, _>("state");
+        assert_eq!(state_value, "archived");
+    }
+
+    async fn register_test_object(state: &AppState, name: &str, expires_at: i64) -> Value {
+        let app = build_router(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/objects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "kind": "file",
+                            "name": name,
+                            "content_base64": base64::engine::general_purpose::STANDARD.encode("preserve"),
+                            "expires_at": expires_at
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        let id = body["data"]["id"].as_str().unwrap();
+        build_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/objects/{id}/seal"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        body
+    }
+
     #[tokio::test]
     async fn workspace_scan_captures_nested_files() {
         let (state, dir) = test_state().await;
@@ -2627,6 +3741,37 @@ mod tests {
             .expect("file apply");
         assert_eq!(body_json(response).await["data"]["deleted_count"], 1);
         assert!(!root.join("old.log").exists());
+    }
+
+    #[tokio::test]
+    async fn model_gated_path_sweep_does_not_fallback_without_model() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("model-gated-paths");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("old.log"), "keep unless reviewed").expect("file");
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "mode": "plan",
+                            "root_path": root,
+                            "entry_type": "file",
+                            "depth": 1,
+                            "older_than_seconds": 0,
+                            "model_gate": true
+                        }))
+                        .expect("plan"),
+                    ))
+                    .expect("plan"),
+            )
+            .await
+            .expect("plan");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

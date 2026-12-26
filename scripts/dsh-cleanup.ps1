@@ -10,6 +10,7 @@ param(
     [string]$Target = "Sessions",
     [int]$Depth = 0,
     [switch]$EmptyOnly,
+    [switch]$RuleOnly,
     [string]$Actor = "dsh-cleanup"
 )
 
@@ -58,7 +59,7 @@ if (-not (Test-Path -LiteralPath $targetRoot -PathType Container)) {
 }
 
 if ($Mode -eq "Plan") {
-    $plan = Invoke-GcApi POST "/path-sweeps" @{
+    $request = @{
         mode = "plan"
         root_path = (Resolve-Path -LiteralPath $targetRoot).Path
         policy_version = "gc.dsh.$($Target.ToLowerInvariant()).v1"
@@ -68,6 +69,8 @@ if ($Mode -eq "Plan") {
         empty_only = [bool]$EmptyOnly
         max_entries = 10000
     }
+    if ($RuleOnly) { $request.model_gate = $false }
+    $plan = Invoke-GcApi POST "/path-sweeps" $request
     Write-Host "plan_id=$($plan.data.id)"
     Write-Host "target=$Target"
     Write-Host "root=$($plan.data.root_path)"
@@ -76,6 +79,7 @@ if ($Mode -eq "Plan") {
     foreach ($candidate in @($plan.candidates)) {
         Write-Host "$($candidate.kind) $($candidate.modified_at) $($candidate.size) $($candidate.path)"
     }
+    Write-Host "model_gate=$($plan.data.model_gate)"
     Write-Host "Run again with -Mode Apply -PlanId $($plan.data.id) to let agent-gc recheck and delete this plan."
     exit 0
 }
