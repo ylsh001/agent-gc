@@ -72,6 +72,15 @@ The service also runs a bounded periodic scan for every active workspace. This c
 by nested child processes after the task runner registered the workspace. A runner can still call
 the precise capture endpoint for short-lived files that may disappear before the next scan.
 
+## Filesystem sweeps
+
+Workspace capture stores a copy in the content-addressed store. It does not remove source files.
+For controlled cleanup of generated directories, `POST /path-sweeps` creates a persisted plan with a
+canonical root, exact entry depth, entry type, modification cutoff, size, and plan digest. Apply
+rechecks the root, symlink boundary, entry type, and newest modification time before removing each
+candidate. Changed or missing entries are skipped and counted. The DSH helper uses this contract for
+old `.dsh/sessions` entries, while project workspaces remain outside its default target.
+
 ## Model review
 
 When model environment variables are configured, `POST /objects/{id}/ai-review` sends only object

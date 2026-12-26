@@ -20,7 +20,7 @@ use std::{
     env,
     path::{Path as FsPath, PathBuf},
     str::FromStr,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::fs;
@@ -395,6 +395,45 @@ struct SweepView {
     plan_digest: String,
     candidate_count: usize,
     deleted_count: i64,
+    created_at: i64,
+    applied_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathSweepRequest {
+    mode: String,
+    root_path: Option<String>,
+    plan_id: Option<String>,
+    policy_version: Option<String>,
+    older_than_seconds: Option<i64>,
+    entry_type: Option<String>,
+    depth: Option<usize>,
+    max_entries: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct PathCandidate {
+    path: String,
+    kind: String,
+    size: u64,
+    modified_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct PathSweepView {
+    id: String,
+    root_path: String,
+    mode: String,
+    state: String,
+    policy_version: String,
+    cutoff_at: i64,
+    entry_type: String,
+    depth: usize,
+    plan_digest: String,
+    candidate_count: usize,
+    candidate_bytes: u64,
+    deleted_count: i64,
+    skipped_count: i64,
     created_at: i64,
     applied_at: Option<i64>,
 }
@@ -1489,6 +1528,283 @@ async fn sweep(
     }
 }
 
+fn path_sweep_from_row(row: &SqliteRow, candidate_count: usize) -> PathSweepView {
+    PathSweepView {
+        id: row.get("id"),
+        root_path: row.get("root_path"),
+        mode: row.get("mode"),
+        state: row.get("state"),
+        policy_version: row.get("policy_version"),
+        cutoff_at: row.get("cutoff_at"),
+        entry_type: row.get("entry_type"),
+        depth: row.get::<i64, _>("depth") as usize,
+        plan_digest: row.get("plan_digest"),
+        candidate_count,
+        candidate_bytes: row.get::<i64, _>("candidate_bytes") as u64,
+        deleted_count: row.get("deleted_count"),
+        skipped_count: row.get("skipped_count"),
+        created_at: row.get("created_at"),
+        applied_at: row.get("applied_at"),
+    }
+}
+
+fn cleanup_root(state: &AppState, value: &str) -> Result<PathBuf, ApiError> {
+    let root = std::fs::canonicalize(value)
+        .map_err(|err| ApiError::BadRequest(format!("cleanup root is unavailable: {err}")))?;
+    if !root.is_dir() {
+        return Err(ApiError::BadRequest(
+            "cleanup root must be a directory".into(),
+        ));
+    }
+    let blob_root =
+        std::fs::canonicalize(&state.blobs.root).unwrap_or_else(|_| state.blobs.root.clone());
+    if root == blob_root
+        || root.starts_with(&blob_root)
+        || blob_root.starts_with(&root)
+        || !path_allowed(&root, &state.allowed_roots)
+    {
+        return Err(ApiError::BadRequest(
+            "cleanup root is outside allowed roots or overlaps blob storage".into(),
+        ));
+    }
+    Ok(root)
+}
+
+fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn path_stats(path: &FsPath) -> Result<(i64, u64), ApiError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(ApiError::io)?;
+    if !metadata.is_dir() {
+        return Ok((modified_seconds(&metadata), metadata.len()));
+    }
+    let mut modified_at = modified_seconds(&metadata);
+    let mut bytes = 0_u64;
+    for entry in WalkDir::new(path).follow_links(false) {
+        let entry = entry.map_err(|err| ApiError::Internal(err.to_string()))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        modified_at = modified_at.max(modified_seconds(&metadata));
+        if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
+    Ok((modified_at, bytes))
+}
+
+async fn path_sweep(
+    State(state): State<AppState>,
+    Json(request): Json<PathSweepRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    match request.mode.as_str() {
+        "plan" => {
+            let root = cleanup_root(
+                &state,
+                request
+                    .root_path
+                    .as_deref()
+                    .ok_or_else(|| ApiError::BadRequest("root_path is required".into()))?,
+            )?;
+            let entry_type = request.entry_type.as_deref().unwrap_or("directory");
+            if !matches!(entry_type, "file" | "directory" | "both") {
+                return Err(ApiError::BadRequest(
+                    "entry_type must be file, directory, or both".into(),
+                ));
+            }
+            let depth = request.depth.unwrap_or(1).clamp(1, 32);
+            let older_than = request
+                .older_than_seconds
+                .unwrap_or(30 * 24 * 60 * 60)
+                .max(0);
+            let cutoff_at = now().saturating_sub(older_than);
+            let max_entries = request.max_entries.unwrap_or(10_000).clamp(1, 100_000);
+            let mut candidates = Vec::new();
+            for entry in WalkDir::new(&root)
+                .follow_links(false)
+                .min_depth(depth)
+                .max_depth(depth)
+            {
+                let entry = entry.map_err(|err| ApiError::Internal(err.to_string()))?;
+                let kind = if entry.file_type().is_dir() {
+                    "directory"
+                } else if entry.file_type().is_file() {
+                    "file"
+                } else {
+                    continue;
+                };
+                if entry_type != "both" && entry_type != kind {
+                    continue;
+                }
+                let (modified_at, size) = path_stats(entry.path())?;
+                if modified_at <= cutoff_at {
+                    candidates.push(PathCandidate {
+                        path: entry.path().to_string_lossy().to_string(),
+                        kind: kind.to_string(),
+                        size,
+                        modified_at,
+                    });
+                    if candidates.len() >= max_entries {
+                        break;
+                    }
+                }
+            }
+            candidates.sort_by(|left, right| left.path.cmp(&right.path));
+            let candidate_json = serde_json::to_string(&candidates)
+                .map_err(|err| ApiError::Internal(err.to_string()))?;
+            let digest = hex::encode(Sha256::digest(candidate_json.as_bytes()));
+            let id = format!("gcpath_{}", Uuid::new_v4().simple());
+            let created_at = now();
+            let candidate_bytes: u64 = candidates.iter().map(|candidate| candidate.size).sum();
+            sqlx::query("INSERT INTO gc_path_sweeps(id, root_path, mode, state, policy_version, cutoff_at, entry_type, depth, plan_digest, candidate_paths_json, candidate_count, candidate_bytes, created_at) VALUES (?, ?, 'plan', 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind(&id)
+                .bind(root.to_string_lossy().to_string())
+                .bind(request.policy_version.as_deref().unwrap_or("gc.path.v1"))
+                .bind(cutoff_at)
+                .bind(entry_type)
+                .bind(i64::try_from(depth).map_err(|_| ApiError::BadRequest("depth is too large".into()))?)
+                .bind(&digest)
+                .bind(candidate_json)
+                .bind(i64::try_from(candidates.len()).map_err(|_| ApiError::Internal("candidate count overflow".into()))?)
+                .bind(i64::try_from(candidate_bytes).map_err(|_| ApiError::Internal("candidate bytes overflow".into()))?)
+                .bind(created_at)
+                .execute(&state.db)
+                .await?;
+            sqlx::query("INSERT INTO gc_events(event_type, payload_json, created_at) VALUES ('path.sweep_planned', ?, ?)")
+                .bind(json!({"sweep_id": id, "root_path": root, "candidate_count": candidates.len()}).to_string())
+                .bind(created_at)
+                .execute(&state.db)
+                .await?;
+            let row = sqlx::query("SELECT * FROM gc_path_sweeps WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&state.db)
+                .await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(
+                    json!({"ok": true, "data": path_sweep_from_row(&row, candidates.len()), "candidates": candidates}),
+                ),
+            ))
+        }
+        "apply" => {
+            let plan_id = request
+                .plan_id
+                .ok_or_else(|| ApiError::BadRequest("plan_id is required".into()))?;
+            let row = sqlx::query("SELECT * FROM gc_path_sweeps WHERE id = ?")
+                .bind(&plan_id)
+                .fetch_optional(&state.db)
+                .await?
+                .ok_or_else(|| ApiError::NotFound("path sweep plan not found".into()))?;
+            if row.get::<String, _>("state") != "planned" {
+                return Err(ApiError::Conflict(
+                    "path sweep plan is no longer pending".into(),
+                ));
+            }
+            let root = cleanup_root(&state, row.get::<String, _>("root_path").as_str())?;
+            let cutoff_at: i64 = row.get("cutoff_at");
+            let candidates: Vec<PathCandidate> =
+                serde_json::from_str(row.get::<String, _>("candidate_paths_json").as_str())
+                    .map_err(|err| ApiError::Internal(err.to_string()))?;
+            let mut deleted = 0_i64;
+            let mut skipped = 0_i64;
+            for candidate in &candidates {
+                let path = PathBuf::from(&candidate.path);
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    skipped += 1;
+                    continue;
+                };
+                if canonical == root
+                    || !canonical.starts_with(&root)
+                    || !path_allowed(&canonical, &state.allowed_roots)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let Ok(metadata) = std::fs::symlink_metadata(&canonical) else {
+                    skipped += 1;
+                    continue;
+                };
+                let kind = if metadata.is_dir() {
+                    "directory"
+                } else if metadata.is_file() {
+                    "file"
+                } else {
+                    "other"
+                };
+                if kind != candidate.kind {
+                    skipped += 1;
+                    continue;
+                }
+                let Ok((modified_at, _)) = path_stats(&canonical) else {
+                    skipped += 1;
+                    continue;
+                };
+                if modified_at > cutoff_at {
+                    skipped += 1;
+                    continue;
+                }
+                let result = if kind == "directory" {
+                    fs::remove_dir_all(&canonical).await
+                } else {
+                    fs::remove_file(&canonical).await
+                };
+                match result {
+                    Ok(()) => deleted += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => skipped += 1,
+                    Err(err) => return Err(ApiError::io(err)),
+                }
+            }
+            let applied_at = now();
+            sqlx::query("UPDATE gc_path_sweeps SET state = 'applied', deleted_count = ?, skipped_count = ?, applied_at = ? WHERE id = ?")
+                .bind(deleted)
+                .bind(skipped)
+                .bind(applied_at)
+                .bind(&plan_id)
+                .execute(&state.db)
+                .await?;
+            sqlx::query("INSERT INTO gc_events(event_type, payload_json, created_at) VALUES ('path.sweep_applied', ?, ?)")
+                .bind(json!({"sweep_id": plan_id, "deleted_count": deleted, "skipped_count": skipped}).to_string())
+                .bind(applied_at)
+                .execute(&state.db)
+                .await?;
+            let result = sqlx::query("SELECT * FROM gc_path_sweeps WHERE id = ?")
+                .bind(&plan_id)
+                .fetch_one(&state.db)
+                .await?;
+            Ok((
+                StatusCode::OK,
+                Json(json!({"ok": true, "data": path_sweep_from_row(&result, candidates.len())})),
+            ))
+        }
+        _ => Err(ApiError::BadRequest("mode must be plan or apply".into())),
+    }
+}
+
+async fn get_path_sweep(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let row = sqlx::query("SELECT * FROM gc_path_sweeps WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("path sweep not found".into()))?;
+    let candidates: Vec<PathCandidate> =
+        serde_json::from_str(row.get::<String, _>("candidate_paths_json").as_str())
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "data": path_sweep_from_row(&row, candidates.len()),
+        "candidates": candidates
+    })))
+}
+
 async fn get_sweep(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1549,6 +1865,8 @@ fn build_router(state: AppState) -> Router {
         .route("/workspaces/{id}/capture", post(capture_path))
         .route("/sweeps", post(sweep))
         .route("/sweeps/{id}", get(get_sweep))
+        .route("/path-sweeps", post(path_sweep))
+        .route("/path-sweeps/{id}", get(get_path_sweep))
         .route("/events", get(events))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -2180,5 +2498,104 @@ mod tests {
             body_json(response).await["data"]["objects"][0]["name"],
             "nested/child/output.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn path_sweep_plans_and_rechecks_dsh_history() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("dsh-sessions");
+        std::fs::create_dir_all(root.join("old-session")).expect("session directory");
+        std::fs::write(root.join("old-session").join("history.jsonl"), "history").expect("history");
+        let app = build_router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "mode": "plan",
+                            "root_path": root,
+                            "entry_type": "directory",
+                            "depth": 1,
+                            "older_than_seconds": 0
+                        }))
+                        .expect("path sweep plan"),
+                    ))
+                    .expect("path sweep plan"),
+            )
+            .await
+            .expect("path sweep plan");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["candidate_count"], 1);
+        let plan_id = body["data"]["id"].as_str().expect("plan id");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        std::fs::write(root.join("old-session").join("new.txt"), "changed").expect("new history");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"mode": "apply", "plan_id": plan_id}))
+                            .expect("path sweep apply"),
+                    ))
+                    .expect("path sweep apply"),
+            )
+            .await
+            .expect("path sweep apply");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["deleted_count"], 0);
+        assert_eq!(body["data"]["skipped_count"], 1);
+        assert!(root.join("old-session").exists());
+
+        std::fs::write(root.join("old.log"), "log").expect("log");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "mode": "plan",
+                            "root_path": root,
+                            "entry_type": "file",
+                            "depth": 1,
+                            "older_than_seconds": 0
+                        }))
+                        .expect("file plan"),
+                    ))
+                    .expect("file plan"),
+            )
+            .await
+            .expect("file plan");
+        let plan_id = body_json(response).await["data"]["id"]
+            .as_str()
+            .expect("file plan id")
+            .to_string();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"mode": "apply", "plan_id": plan_id}))
+                            .expect("file apply"),
+                    ))
+                    .expect("file apply"),
+            )
+            .await
+            .expect("file apply");
+        assert_eq!(body_json(response).await["data"]["deleted_count"], 1);
+        assert!(!root.join("old.log").exists());
     }
 }

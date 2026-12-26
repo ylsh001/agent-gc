@@ -69,6 +69,8 @@ POST /workspaces/{id}/scan
 POST /workspaces/{id}/capture
 POST /sweeps
 GET  /sweeps/{id}
+POST /path-sweeps
+GET  /path-sweeps/{id}
 GET  /events
 ```
 
@@ -102,6 +104,17 @@ successful objects are left undeleted.
 
 ```powershell
 pwsh -File scripts/stress.ps1 -BaseUrl http://127.0.0.1:18086 -Concurrency 8 -RequestsPerWorker 50
+```
+
+`path-sweeps` is the controlled filesystem cleanup flow. It stores a plan of old files or
+directories, checks the root and current modification time again during apply, and records skipped
+entries. The DSH helper targets only old two-level session directories under `.dsh\sessions`.
+It never removes the DSH home or a project workspace by itself.
+
+```powershell
+pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Plan -OlderThanDays 30
+pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Apply -PlanId <plan-id>
+pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target StorageSessions -Mode Plan -OlderThanDays 30
 ```
 
 The local tool catalogue is deliberately small. It provides a stable target for lifecycle tests,
