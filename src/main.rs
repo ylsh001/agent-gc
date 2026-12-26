@@ -46,6 +46,7 @@ struct AppState {
     max_object_bytes: u64,
     model: Option<ModelClient>,
     allowed_roots: Vec<PathBuf>,
+    workspace_excludes: Vec<String>,
     watch_interval_ms: u64,
     ai_auto_promote: bool,
 }
@@ -1209,7 +1210,10 @@ async fn scan_workspace_once(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            entry.depth() == 0 || !(entry.file_type().is_dir() && skip_directory(entry.path()))
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && (skip_directory(entry.path())
+                        || path_excluded(&root, entry.path(), &state.workspace_excludes)))
         })
     {
         if result.scanned_files >= max_files {
@@ -1221,6 +1225,9 @@ async fn scan_workspace_once(
             continue;
         };
         if !entry.file_type().is_file() {
+            continue;
+        }
+        if path_excluded(&root, entry.path(), &state.workspace_excludes) {
             continue;
         }
         result.scanned_files += 1;
@@ -1477,6 +1484,18 @@ async fn action_safety_facts(
         legal_hold: object.legal_hold,
         object_state: object.state.clone(),
         tool_kind: tool_kind(&object.kind),
+    })
+}
+
+fn path_excluded(root: &FsPath, path: &FsPath, excludes: &[String]) -> bool {
+    let relative = relative_name(root, path);
+    excludes.iter().any(|pattern| {
+        let pattern = pattern.trim_matches('/');
+        if let Some(prefix) = pattern.strip_suffix("/**") {
+            relative == prefix || relative.starts_with(&format!("{prefix}/"))
+        } else {
+            relative == pattern
+        }
     })
 }
 
@@ -2803,6 +2822,7 @@ async fn init_state_with_config(config: &cli::RuntimeConfig) -> Result<AppState,
         max_object_bytes: config.max_object_bytes,
         model,
         allowed_roots: config.allowed_roots.clone(),
+        workspace_excludes: config.workspace_excludes.clone(),
         watch_interval_ms: config.watch_interval_ms,
         ai_auto_promote: config.ai_auto_promote,
     })
@@ -2901,6 +2921,7 @@ mod tests {
                 max_object_bytes: DEFAULT_MAX_BYTES,
                 model: None,
                 allowed_roots: vec![],
+                workspace_excludes: vec![],
                 watch_interval_ms: 0,
                 ai_auto_promote: false,
             },

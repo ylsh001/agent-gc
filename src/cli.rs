@@ -170,6 +170,7 @@ pub(crate) struct RuntimeConfig {
     pub bind: String,
     pub max_object_bytes: u64,
     pub allowed_roots: Vec<PathBuf>,
+    pub workspace_excludes: Vec<String>,
     pub watch_interval_ms: u64,
     pub model_base_url: Option<String>,
     pub model_name: String,
@@ -282,6 +283,7 @@ pub(crate) fn load_runtime_config(
         .filter_map(|value| std_fs::canonicalize(value).ok())
         .filter(|path| path.is_dir())
         .collect();
+    let workspace_excludes = workspace.exclude.unwrap_or_default();
     let model_base_url = env::var("AGENT_GC_MODEL_BASE_URL")
         .ok()
         .or(model.base_url)
@@ -329,6 +331,7 @@ pub(crate) fn load_runtime_config(
             .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}")),
         max_object_bytes,
         allowed_roots,
+        workspace_excludes,
         watch_interval_ms,
         model_base_url,
         model_name,
@@ -522,7 +525,10 @@ pub(crate) async fn run(cli: Cli) -> Result<(), String> {
         let path = path
             .or(cli.config)
             .unwrap_or_else(|| PathBuf::from(".agent-gc/config.toml"));
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent)
                 .await
                 .map_err(|err| format!("cannot create config directory: {err}"))?;
@@ -769,6 +775,7 @@ timeout_seconds = 7
 [workspace]
 allowed_roots = ["."]
 watch_interval_seconds = 3
+exclude = ["ignored/**"]
 [policy]
 auto_promote = true
 "#,
@@ -797,6 +804,7 @@ auto_promote = true
         assert_eq!(config.model_name, "test-model");
         assert_eq!(config.model_timeout_ms, 7_000);
         assert_eq!(config.watch_interval_ms, 3_000);
+        assert_eq!(config.workspace_excludes, vec!["ignored/**"]);
         assert!(config.ai_auto_promote);
     }
 
@@ -840,5 +848,22 @@ auto_promote = true
                 .iter()
                 .any(|error| error.contains("escapes package"))
         );
+    }
+
+    #[test]
+    fn matches_recursive_workspace_excludes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+
+        assert!(path_excluded(
+            root,
+            &root.join("ignored/nested/output.txt"),
+            &["ignored/**".into()]
+        ));
+        assert!(!path_excluded(
+            root,
+            &root.join("keep/output.txt"),
+            &["ignored/**".into()]
+        ));
     }
 }
