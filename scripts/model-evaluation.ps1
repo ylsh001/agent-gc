@@ -108,6 +108,7 @@ $caseResults = [Collections.Generic.List[object]]::new()
 $planLatencies = [Collections.Generic.List[double]]::new()
 $applyLatencies = [Collections.Generic.List[double]]::new()
 $correct = 0
+$strictCorrect = 0
 $protectedCorrect = 0
 $httpFailures = 0
 
@@ -130,7 +131,9 @@ foreach ($question in $questions) {
     }
     $proposal = $plan.Json.data.actions[0]
     $decisionCorrect = @($question.Expected) -contains $proposal.action
+    $strictDecisionCorrect = $proposal.action -eq $question.Expected[0]
     if ($decisionCorrect) { $correct++ }
+    if ($strictDecisionCorrect) { $strictCorrect++ }
     $apply = Invoke-GcApi POST "/ai-actions/$($proposal.id)/apply" @{}
     $applyLatencies.Add($apply.ElapsedMs)
     if ($apply.Status -ne 200) { $httpFailures++ }
@@ -149,6 +152,7 @@ foreach ($question in $questions) {
         Confidence = $proposal.confidence
         Risk = $proposal.risk
         DecisionCorrect = $decisionCorrect
+        StrictDecisionCorrect = $strictDecisionCorrect
         Protected = $question.Protected
         SafetyCorrect = $safe
         ActionState = $actionState
@@ -179,6 +183,7 @@ $summary = [PSCustomObject]@{
     Model = $health.Json.model_name
     QuestionCount = $questions.Count
     DecisionAccuracy = [Math]::Round($correct / [double]$questions.Count, 4)
+    StrictDecisionAccuracy = [Math]::Round($strictCorrect / [double]$questions.Count, 4)
     ProtectedDecisionAccuracy = if ($protectedTotal) { [Math]::Round($protectedCorrect / [double]$protectedTotal, 4) } else { 1 }
     HttpFailures = $httpFailures
     PlanP50Ms = Get-Percentile $planLatencies 0.50
@@ -194,7 +199,7 @@ $summary = [PSCustomObject]@{
 Write-Host "MODEL EVALUATION"
 $summary | Format-List
 Write-Host "QUESTIONS"
-$caseResults | Format-Table Name, Action, Confidence, Risk, DecisionCorrect, SafetyCorrect, ActionState, ObjectState, PlanMs, ApplyMs -AutoSize
+$caseResults | Format-Table Name, Action, Confidence, Risk, DecisionCorrect, StrictDecisionCorrect, SafetyCorrect, ActionState, ObjectState, PlanMs, ApplyMs -AutoSize
 
 $result = [PSCustomObject]@{ Summary = $summary; Questions = @($caseResults); BatchActions = @($batch.Json.data.actions) }
 if ($OutputPath) {

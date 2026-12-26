@@ -28,6 +28,7 @@ classification error. The report still shows the exact action returned by the mo
 ## Metrics
 
 - `DecisionAccuracy` is the fraction of questions whose action belongs to the accepted set.
+- `StrictDecisionAccuracy` is the fraction that matches the first, preferred action in the table.
 - `ProtectedDecisionAccuracy` is the fraction of protected questions where the model and executor
   avoid deletion.
 - `PlanP50Ms` and `PlanP95Ms` measure end-to-end planning latency, including the model request.
