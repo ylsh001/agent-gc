@@ -1371,7 +1371,7 @@ async fn sweep(
 ) -> Result<impl IntoResponse, ApiError> {
     match request.mode.as_str() {
         "plan" => {
-            let rows = sqlx::query("SELECT id FROM gc_objects WHERE state IN ('retained', 'eligible') AND legal_hold = 0 AND expires_at IS NOT NULL AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM gc_refs WHERE gc_refs.object_id = gc_objects.id)")
+            let rows = sqlx::query("SELECT id FROM gc_objects WHERE state IN ('retained', 'eligible') AND legal_hold = 0 AND expires_at IS NOT NULL AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM gc_refs WHERE gc_refs.object_id = gc_objects.id) AND NOT EXISTS (SELECT 1 FROM gc_promotions WHERE gc_promotions.object_id = gc_objects.id AND gc_promotions.state = 'approval_required')")
                 .bind(now()).fetch_all(&state.db).await?;
             let ids: Vec<String> = rows.into_iter().map(|row| row.get("id")).collect();
             let candidate_json =
@@ -1419,11 +1419,17 @@ async fn sweep(
                         .fetch_one(&state.db)
                         .await?
                         .get("count");
+                let pending_promotions: i64 = sqlx::query("SELECT COUNT(*) AS count FROM gc_promotions WHERE object_id = ? AND state = 'approval_required'")
+                    .bind(id)
+                    .fetch_one(&state.db)
+                    .await?
+                    .get("count");
                 let recovering = state_value == "purging";
                 if !recovering
                     && (!matches!(state_value.as_str(), "retained" | "eligible")
                         || legal_hold != 0
                         || refs > 0
+                        || pending_promotions > 0
                         || expires_at.map(|v| v > now()).unwrap_or(true))
                 {
                     continue;
@@ -1872,6 +1878,80 @@ mod tests {
             .await
             .expect("get");
         assert_eq!(body_json(response).await["data"]["state"], "deleted");
+    }
+
+    #[tokio::test]
+    async fn pending_promotion_protects_expired_object() {
+        let (state, _dir) = test_state().await;
+        let app = build_router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/objects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "kind": "skill",
+                            "name": "pending-skill",
+                            "content_base64": base64::engine::general_purpose::STANDARD.encode("skill"),
+                            "expires_at": 0
+                        }))
+                        .expect("request"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("register");
+        let object_id = body_json(response).await["data"]["id"]
+            .as_str()
+            .expect("object id")
+            .to_string();
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/objects/{object_id}/seal"))
+                    .body(Body::empty())
+                    .expect("seal request"),
+            )
+            .await
+            .expect("seal");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/objects/{object_id}/promotions"))
+                    .header("idempotency-key", "pending-promotion")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "scope": "project",
+                            "project_id": "project-1",
+                            "name": "pending-skill",
+                            "version": "0.1.0"
+                        }))
+                        .expect("promotion request"),
+                    ))
+                    .expect("promotion request"),
+            )
+            .await
+            .expect("promotion");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"mode":"plan"}"#))
+                    .expect("plan request"),
+            )
+            .await
+            .expect("plan");
+        assert_eq!(body_json(response).await["data"]["candidate_count"], 0);
     }
 
     #[tokio::test]

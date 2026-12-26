@@ -84,6 +84,26 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
+## Regression and stress tests
+
+With a running service, the regression script checks health, content round trips, expiry cleanup,
+reference and pending-promotion protection, promotion idempotency and rollback, workspace capture,
+and the event stream. Pass `-WorkspaceRoot` to enable the workspace checks. Pass `-ModelReview` only
+when the model environment variables are configured.
+
+```powershell
+pwsh -File scripts/regression.ps1 -BaseUrl http://127.0.0.1:18086
+pwsh -File scripts/regression.ps1 -BaseUrl http://127.0.0.1:18086 -WorkspaceRoot $PWD
+```
+
+The stress script uses PowerShell 7 parallel workers to register and seal objects, reports worker
+latency and throughput, then plans and applies cleanup. It exits nonzero on request failures or if
+successful objects are left undeleted.
+
+```powershell
+pwsh -File scripts/stress.ps1 -BaseUrl http://127.0.0.1:18086 -Concurrency 8 -RequestsPerWorker 50
+```
+
 The local tool catalogue is deliberately small. It provides a stable target for lifecycle tests,
 while publication into the Center `tools` module remains a separate versioned adapter.
 
