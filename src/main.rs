@@ -129,6 +129,8 @@ struct AiActionView {
 
 impl BlobStore {
     async fn new(root: PathBuf, max_bytes: u64) -> Result<Self, ApiError> {
+        fs::create_dir_all(&root).await.map_err(ApiError::io)?;
+        let root = fs::canonicalize(&root).await.map_err(ApiError::io)?;
         let staging = root.join("staging");
         fs::create_dir_all(&staging).await.map_err(ApiError::io)?;
         fs::create_dir_all(root.join("objects").join("sha256"))
