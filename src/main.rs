@@ -8,6 +8,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::Utc;
+use clap::Parser;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +29,8 @@ use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+mod cli;
 
 const VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 18086;
@@ -2758,13 +2761,11 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn init_state() -> Result<AppState, ApiError> {
-    let workspace = env::var("AGENT_GC_WORKSPACE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./data/agent-gc"));
-    fs::create_dir_all(&workspace).await.map_err(ApiError::io)?;
-    let database_url = env::var("AGENT_GC_DATABASE_URL")
-        .unwrap_or_else(|_| format!("sqlite://{}", workspace.join("agent-gc.db").display()));
+async fn init_state_with_config(config: &cli::RuntimeConfig) -> Result<AppState, ApiError> {
+    fs::create_dir_all(&config.data_dir)
+        .await
+        .map_err(ApiError::io)?;
+    let database_url = config.database_url.clone();
     let options = SqliteConnectOptions::from_str(&database_url)
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .create_if_missing(true);
@@ -2773,32 +2774,21 @@ async fn init_state() -> Result<AppState, ApiError> {
         .connect_with(options)
         .await?;
     sqlx::migrate!("./migrations").run(&db).await?;
-    let max_object_bytes = env::var("AGENT_GC_MAX_OBJECT_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_MAX_BYTES);
-    let blobs = BlobStore::new(workspace.join("blob-store"), max_object_bytes).await?;
-    let model = match (
-        env::var("AGENT_GC_MODEL_BASE_URL").ok(),
-        env::var("AGENT_GC_MODEL_API_KEY").ok(),
-    ) {
+    let blobs = BlobStore::new(config.blob_store.clone(), config.max_object_bytes).await?;
+    let model = match (config.model_base_url.clone(), config.model_api_key.clone()) {
         (Some(base_url), Some(api_key))
             if !base_url.trim().is_empty() && !api_key.trim().is_empty() =>
         {
-            let timeout_ms = env::var("AGENT_GC_MODEL_TIMEOUT_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(60_000);
             Some(ModelClient {
                 http: HttpClient::builder()
-                    .timeout(Duration::from_millis(timeout_ms))
+                    .timeout(Duration::from_millis(config.model_timeout_ms))
                     .build()
                     .map_err(|err| {
                         ApiError::Internal(format!("model client setup failed: {err}"))
                     })?,
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key,
-                model: env::var("AGENT_GC_MODEL_NAME").unwrap_or_else(|_| "gpt-6.3-astra".into()),
+                model: config.model_name.clone(),
             })
         }
         (Some(_), None) | (None, Some(_)) => {
@@ -2807,30 +2797,14 @@ async fn init_state() -> Result<AppState, ApiError> {
         }
         _ => None,
     };
-    let allowed_roots = env::var("AGENT_GC_ALLOWED_ROOTS")
-        .unwrap_or_default()
-        .split(';')
-        .filter(|value| !value.trim().is_empty())
-        .filter_map(|value| match std::fs::canonicalize(value) {
-            Ok(path) if path.is_dir() => Some(path),
-            _ => None,
-        })
-        .collect();
-    let watch_interval_ms = env::var("AGENT_GC_WATCH_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(10_000);
-    let ai_auto_promote = env::var("AGENT_GC_AI_AUTO_PROMOTE")
-        .ok()
-        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"));
     Ok(AppState {
         db,
         blobs,
-        max_object_bytes,
+        max_object_bytes: config.max_object_bytes,
         model,
-        allowed_roots,
-        watch_interval_ms,
-        ai_auto_promote,
+        allowed_roots: config.allowed_roots.clone(),
+        watch_interval_ms: config.watch_interval_ms,
+        ai_auto_promote: config.ai_auto_promote,
     })
 }
 
@@ -2870,6 +2844,17 @@ fn spawn_workspace_watcher(state: AppState) {
     });
 }
 
+async fn serve_http(state: AppState, bind: String) -> Result<(), String> {
+    spawn_workspace_watcher(state.clone());
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .map_err(|err| format!("agent-gc bind failed on {bind}: {err}"))?;
+    info!(%bind, version = VERSION, "agent-gc listening");
+    axum::serve(listener, build_router(state))
+        .await
+        .map_err(|err| format!("agent-gc stopped: {err}"))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -2877,25 +2862,10 @@ async fn main() {
             env::var("RUST_LOG").unwrap_or_else(|_| "agent_gc=info,tower_http=info".into()),
         )
         .init();
-    let state = match init_state().await {
-        Ok(state) => state,
-        Err(err) => {
-            error!(error = %err, "agent-gc startup failed");
-            std::process::exit(1);
-        }
-    };
-    spawn_workspace_watcher(state.clone());
-    let bind = env::var("AGENT_GC_BIND").unwrap_or_else(|_| format!("127.0.0.1:{DEFAULT_PORT}"));
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            error!(%bind, error = %err, "agent-gc bind failed");
-            std::process::exit(1);
-        }
-    };
-    info!(%bind, version = VERSION, "agent-gc listening");
-    if let Err(err) = axum::serve(listener, build_router(state)).await {
-        error!(error = %err, "agent-gc stopped");
+    if let Err(err) = cli::run(cli::Cli::parse()).await {
+        error!(error = %err, "agent-gc command failed");
+        eprintln!("agent-gc: {err}");
+        std::process::exit(1);
     }
 }
 

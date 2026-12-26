@@ -51,6 +51,40 @@ Configuration:
 | `AGENT_GC_AI_AUTO_PROMOTE` | `false` | Allow a low-risk, high-confidence model action to approve a tool promotion automatically |
 | `RUST_LOG` | `agent_gc=info,tower_http=info` | Log filter |
 
+## CLI
+
+The standalone binary is the primary integration surface. The HTTP server remains available through
+`serve` for compatibility. Create a starter TOML file, inspect the resolved settings, and initialize
+the local SQLite and content store with these commands:
+
+```powershell
+cargo run -- init --path .agent-gc/config.toml
+cargo run -- --config .agent-gc/config.toml config show
+cargo run -- --config .agent-gc/config.toml doctor
+```
+
+The same commands work with a released `agent-gc` binary instead of `cargo run --`. Workspace
+capture is bounded and explicit. `scan` performs one recursive capture and `watch` keeps a
+registered workspace reconciled until Ctrl+C. Structured output is available with `--json`.
+
+```powershell
+agent-gc --config .agent-gc/config.toml --json workspace scan --root $PWD
+agent-gc --config .agent-gc/config.toml workspace watch --root $PWD
+agent-gc --config .agent-gc/config.toml --json workspace status
+agent-gc --config .agent-gc/config.toml --json artifact list --state retained
+```
+
+Tool packages use the `agent-tool.v1` manifest plus a `SKILL.md` and script entrypoints. Validate a
+package or discover packages below a directory before wiring promotion into the Tool Center.
+
+```powershell
+agent-gc --json tool validate --package .\repo-checker
+agent-gc --json tool discover --root .\tools
+```
+
+The current CLI slice shares the database, blob store, workspace scanner, and policy checks with the
+HTTP adapter. Tool Center publication and CLI promotion commands are the next implementation stage.
+
 ## Endpoints
 
 ```text

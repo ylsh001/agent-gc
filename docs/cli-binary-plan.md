@@ -8,6 +8,15 @@ and JSON or JSONL output. The current Axum service remains a compatibility adapt
 The lifecycle, model, workspace, promotion, and tool-center logic moves into a reusable Rust library
 so every entry point shares the same policy checks and audit records.
 
+## Implementation Status
+
+The first CLI slice is implemented on the standalone branch. It provides `init`, `config show`,
+`doctor`, `serve`, bounded `workspace scan`, event-backed `workspace watch`, `workspace status`,
+`artifact list`, and Skill plus script package `tool validate` and `tool discover`. TOML settings,
+environment overrides, JSON output, and the existing HTTP compatibility adapter use the same runtime
+configuration and database state. Tool Center publication and CLI promotion commands remain the next
+stage of the migration.
+
 ## Product Shape
 
 The release contains one executable for each platform.
