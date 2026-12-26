@@ -1,0 +1,1 @@
+ALTER TABLE gc_path_sweeps ADD COLUMN empty_only INTEGER NOT NULL DEFAULT 0;

@@ -115,6 +115,7 @@ It never removes the DSH home or a project workspace by itself.
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Plan -OlderThanDays 30
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Mode Apply -PlanId <plan-id>
 pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target StorageSessions -Mode Plan -OlderThanDays 30
+pwsh -File scripts/dsh-cleanup.ps1 -BaseUrl http://127.0.0.1:18086 -Target Sessions -Depth 1 -EmptyOnly -Mode Plan
 ```
 
 The local tool catalogue is deliberately small. It provides a stable target for lifecycle tests,

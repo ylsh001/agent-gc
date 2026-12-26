@@ -409,6 +409,7 @@ struct PathSweepRequest {
     entry_type: Option<String>,
     depth: Option<usize>,
     max_entries: Option<usize>,
+    empty_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -429,6 +430,7 @@ struct PathSweepView {
     cutoff_at: i64,
     entry_type: String,
     depth: usize,
+    empty_only: bool,
     plan_digest: String,
     candidate_count: usize,
     candidate_bytes: u64,
@@ -1538,6 +1540,7 @@ fn path_sweep_from_row(row: &SqliteRow, candidate_count: usize) -> PathSweepView
         cutoff_at: row.get("cutoff_at"),
         entry_type: row.get("entry_type"),
         depth: row.get::<i64, _>("depth") as usize,
+        empty_only: row.get::<i64, _>("empty_only") != 0,
         plan_digest: row.get("plan_digest"),
         candidate_count,
         candidate_bytes: row.get::<i64, _>("candidate_bytes") as u64,
@@ -1619,6 +1622,12 @@ async fn path_sweep(
                 ));
             }
             let depth = request.depth.unwrap_or(1).clamp(1, 32);
+            let empty_only = request.empty_only.unwrap_or(false);
+            if empty_only && entry_type == "file" {
+                return Err(ApiError::BadRequest(
+                    "empty_only requires directory or both entry_type".into(),
+                ));
+            }
             let older_than = request
                 .older_than_seconds
                 .unwrap_or(30 * 24 * 60 * 60)
@@ -1642,6 +1651,15 @@ async fn path_sweep(
                 if entry_type != "both" && entry_type != kind {
                     continue;
                 }
+                if empty_only
+                    && kind == "directory"
+                    && std::fs::read_dir(entry.path())
+                        .map_err(ApiError::io)?
+                        .next()
+                        .is_some()
+                {
+                    continue;
+                }
                 let (modified_at, size) = path_stats(entry.path())?;
                 if modified_at <= cutoff_at {
                     candidates.push(PathCandidate {
@@ -1662,13 +1680,14 @@ async fn path_sweep(
             let id = format!("gcpath_{}", Uuid::new_v4().simple());
             let created_at = now();
             let candidate_bytes: u64 = candidates.iter().map(|candidate| candidate.size).sum();
-            sqlx::query("INSERT INTO gc_path_sweeps(id, root_path, mode, state, policy_version, cutoff_at, entry_type, depth, plan_digest, candidate_paths_json, candidate_count, candidate_bytes, created_at) VALUES (?, ?, 'plan', 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            sqlx::query("INSERT INTO gc_path_sweeps(id, root_path, mode, state, policy_version, cutoff_at, entry_type, depth, empty_only, plan_digest, candidate_paths_json, candidate_count, candidate_bytes, created_at) VALUES (?, ?, 'plan', 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&id)
                 .bind(root.to_string_lossy().to_string())
                 .bind(request.policy_version.as_deref().unwrap_or("gc.path.v1"))
                 .bind(cutoff_at)
                 .bind(entry_type)
                 .bind(i64::try_from(depth).map_err(|_| ApiError::BadRequest("depth is too large".into()))?)
+                .bind(if empty_only { 1_i64 } else { 0_i64 })
                 .bind(&digest)
                 .bind(candidate_json)
                 .bind(i64::try_from(candidates.len()).map_err(|_| ApiError::Internal("candidate count overflow".into()))?)
@@ -1708,6 +1727,7 @@ async fn path_sweep(
             }
             let root = cleanup_root(&state, row.get::<String, _>("root_path").as_str())?;
             let cutoff_at: i64 = row.get("cutoff_at");
+            let empty_only: bool = row.get::<i64, _>("empty_only") != 0;
             let candidates: Vec<PathCandidate> =
                 serde_json::from_str(row.get::<String, _>("candidate_paths_json").as_str())
                     .map_err(|err| ApiError::Internal(err.to_string()))?;
@@ -1738,6 +1758,16 @@ async fn path_sweep(
                     "other"
                 };
                 if kind != candidate.kind {
+                    skipped += 1;
+                    continue;
+                }
+                if empty_only
+                    && kind == "directory"
+                    && std::fs::read_dir(&canonical)
+                        .map_err(ApiError::io)?
+                        .next()
+                        .is_some()
+                {
                     skipped += 1;
                     continue;
                 }
@@ -2597,5 +2627,64 @@ mod tests {
             .expect("file apply");
         assert_eq!(body_json(response).await["data"]["deleted_count"], 1);
         assert!(!root.join("old.log").exists());
+    }
+
+    #[tokio::test]
+    async fn empty_only_path_sweep_does_not_select_nonempty_directories() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("dsh-groups");
+        std::fs::create_dir_all(root.join("empty-group")).expect("empty group");
+        std::fs::create_dir_all(root.join("active-group")).expect("active group");
+        std::fs::write(root.join("active-group").join("session.jsonl"), "active")
+            .expect("active session");
+        let app = build_router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "mode": "plan",
+                            "root_path": root,
+                            "entry_type": "directory",
+                            "depth": 1,
+                            "older_than_seconds": 0,
+                            "empty_only": true
+                        }))
+                        .expect("empty plan"),
+                    ))
+                    .expect("empty plan"),
+            )
+            .await
+            .expect("empty plan");
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["candidate_count"], 1);
+        assert!(
+            body["candidates"][0]["path"]
+                .as_str()
+                .expect("candidate path")
+                .ends_with("empty-group")
+        );
+        let plan_id = body["data"]["id"].as_str().expect("empty plan id");
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/path-sweeps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({"mode": "apply", "plan_id": plan_id}))
+                            .expect("empty apply"),
+                    ))
+                    .expect("empty apply"),
+            )
+            .await
+            .expect("empty apply");
+        assert_eq!(body_json(response).await["data"]["deleted_count"], 1);
+        assert!(!root.join("empty-group").exists());
+        assert!(root.join("active-group").exists());
     }
 }

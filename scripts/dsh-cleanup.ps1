@@ -9,6 +9,7 @@ param(
     [ValidateSet("Sessions", "StorageSessions")]
     [string]$Target = "Sessions",
     [int]$Depth = 0,
+    [switch]$EmptyOnly,
     [string]$Actor = "dsh-cleanup"
 )
 
@@ -64,6 +65,7 @@ if ($Mode -eq "Plan") {
         older_than_seconds = $OlderThanDays * 24 * 60 * 60
         entry_type = $entryType
         depth = $depth
+        empty_only = [bool]$EmptyOnly
         max_entries = 10000
     }
     Write-Host "plan_id=$($plan.data.id)"

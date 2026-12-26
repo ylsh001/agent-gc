@@ -78,8 +78,9 @@ Workspace capture stores a copy in the content-addressed store. It does not remo
 For controlled cleanup of generated directories, `POST /path-sweeps` creates a persisted plan with a
 canonical root, exact entry depth, entry type, modification cutoff, size, and plan digest. Apply
 rechecks the root, symlink boundary, entry type, and newest modification time before removing each
-candidate. Changed or missing entries are skipped and counted. The DSH helper uses this contract for
-old `.dsh/sessions` entries, while project workspaces remain outside its default target.
+candidate. Changed or missing entries are skipped and counted. An `empty_only` plan can select only
+directories with no children, and apply rechecks that condition again. The DSH helper uses this
+contract for old `.dsh/sessions` entries, while project workspaces remain outside its default target.
 
 ## Model review
 
