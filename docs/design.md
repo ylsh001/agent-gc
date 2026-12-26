@@ -8,6 +8,10 @@ short-lived task objects from reusable tools and records every cleanup or promot
 The first standalone release stores objects locally. It does not read Agent Center tables and
 does not execute arbitrary generated commands.
 
+The product migration to a distributable Rust CLI binary is documented in
+[cli-binary-plan.md](cli-binary-plan.md). The current HTTP surface remains a compatibility adapter
+until the CLI and JSONL protocol are published.
+
 ## Object lifecycle
 
     registered -> quarantined -> retained

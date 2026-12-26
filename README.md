@@ -1,6 +1,9 @@
 # agent-gc
 
-`agent-gc` is a standalone Rust service for the lifecycle of resources created during AI tasks.
+`agent-gc` is a standalone Rust lifecycle engine for resources created during AI tasks. The current
+release exposes the engine through HTTP while the target product is a distributable CLI binary with
+TOML configuration, workspace watch mode, and a local Tool Center. The persisted migration plan is
+in [docs/cli-binary-plan.md](docs/cli-binary-plan.md).
 It keeps temporary artifacts safe, produces auditable cleanup plans, and promotes approved tool
 candidates into a local immutable tool catalogue. The service is intentionally independent from
 Agent Center while its HTTP contracts stabilize.
