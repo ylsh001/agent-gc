@@ -1464,8 +1464,16 @@ async fn insert_lineage_edge(
     confidence: f64,
     evidence: Value,
 ) -> Result<(), ApiError> {
+    let edge_key = format!(
+        "{from_kind}\0{from_id}\0{to_kind}\0{to_id}\0{relation}\0{}",
+        process_id.unwrap_or_default()
+    );
+    let edge_id = format!(
+        "gcedge_{}",
+        hex::encode(Sha256::digest(edge_key.as_bytes()))
+    );
     sqlx::query("INSERT OR IGNORE INTO gc_lineage_edges(id, from_kind, from_id, to_kind, to_id, relation, process_id, event_id, confidence, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(format!("gcedge_{}", Uuid::new_v4().simple())).bind(from_kind).bind(from_id).bind(to_kind).bind(to_id)
+        .bind(edge_id).bind(from_kind).bind(from_id).bind(to_kind).bind(to_id)
         .bind(relation).bind(process_id).bind(event_id).bind(confidence.clamp(0.0, 1.0)).bind(evidence.to_string()).bind(now())
         .execute(&state.db).await?;
     Ok(())
@@ -1494,7 +1502,7 @@ async fn lineage_record_event(
         ));
     }
     if let Some(path) = path.as_ref()
-        && !path_allowed(path, &state.allowed_roots)
+        && (managed(state, path) || !path_allowed(path, &state.allowed_roots))
     {
         return Err(ApiError::BadRequest(
             "lineage path is outside allowed roots".into(),
@@ -1505,6 +1513,13 @@ async fn lineage_record_event(
         .as_deref()
         .map(|path| lineage_path(path, cwd))
         .transpose()?;
+    if let Some(related) = related.as_ref()
+        && (managed(state, related) || !path_allowed(related, &state.allowed_roots))
+    {
+        return Err(ApiError::BadRequest(
+            "lineage related path is outside allowed roots".into(),
+        ));
+    }
     if path.is_none() && related.is_some() {
         return Err(ApiError::BadRequest(
             "related_path requires a file path".into(),
@@ -1763,7 +1778,9 @@ async fn lineage_scan(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            entry.depth() == 0 || !(entry.file_type().is_dir() && skip_directory(entry.path()))
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && (skip_directory(entry.path()) || managed(&state, entry.path())))
         })
     {
         if scanned >= max_files {
@@ -1776,7 +1793,10 @@ async fn lineage_scan(
                 continue;
             }
         };
-        if !entry.file_type().is_file() || sensitive_filename(entry.path()) {
+        if !entry.file_type().is_file()
+            || sensitive_filename(entry.path())
+            || managed(&state, entry.path())
+        {
             continue;
         }
         scanned += 1;
@@ -4595,6 +4615,49 @@ mod tests {
         assert!(edges.iter().any(|edge| edge["relation"] == "same_content"));
         assert!(edges.iter().any(|edge| edge["relation"] == "spawned"));
         let response = app
+            .clone()
+            .oneshot(event("read", &input, None, 100, None))
+            .await
+            .expect("repeated event");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/lineage/graph?task_id=task-lineage")
+                    .body(Body::empty())
+                    .expect("repeat graph request"),
+            )
+            .await
+            .expect("repeat graph");
+        let repeated_edges = body_json(response).await["data"]["edges"]
+            .as_array()
+            .expect("repeated edges")
+            .len();
+        let response = app
+            .clone()
+            .oneshot(event("read", &input, None, 100, None))
+            .await
+            .expect("second repeated event");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/lineage/graph?task_id=task-lineage")
+                    .body(Body::empty())
+                    .expect("second repeat graph request"),
+            )
+            .await
+            .expect("second repeat graph");
+        let second_repeated_edges = body_json(response).await["data"]["edges"]
+            .as_array()
+            .expect("second repeated edges")
+            .len();
+        assert_eq!(second_repeated_edges, repeated_edges);
+        let response = app
             .oneshot(
                 axum::http::Request::builder()
                     .method("GET")
@@ -4622,10 +4685,15 @@ mod tests {
         std::fs::create_dir_all(&root).expect("scan root");
         std::fs::write(root.join("visible.txt"), "visible").expect("visible");
         std::fs::write(root.join(".env"), "SECRET=do-not-read").expect("secret");
+        std::fs::write(
+            dir.path().join("blob-store").join("managed.txt"),
+            "internal",
+        )
+        .expect("managed file");
         let response = lineage_scan(
             State(state),
             Json(LineageScanRequest {
-                root_path: root.to_string_lossy().to_string(),
+                root_path: dir.path().to_string_lossy().to_string(),
                 workspace_id: None,
                 task_id: Some("task-scan".into()),
                 max_files: Some(10),
