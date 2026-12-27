@@ -1,0 +1,37 @@
+# Agent GC runs locally. Only "serve" opens this listener.
+bind = "127.0.0.1:18086"
+
+[storage]
+# Relative database, blob and Tool Center paths are under data_dir.
+data_dir = "~/.local/share/agent-gc"
+database = "agent-gc.db"
+blob_store = "blob-store"
+
+[tool_center]
+# Reserved for local packages. Validation never installs or runs scripts.
+root = "tool-center"
+
+[model]
+# Empty base_url disables the model. Use a trusted HTTPS URL, optionally ending in /v1.
+# Set the key in the environment of the calling process. Never put the key here.
+provider = "openai-compatible"
+base_url = ""
+model = "gpt-6.3-astra"
+api_key_env = "AGENT_GC_MODEL_API_KEY"
+timeout_seconds = 60
+
+[workspace]
+# Add existing, trusted directories to restrict capture. Use forward slashes on Windows.
+# allowed_roots = ["C:/work/scratch"]
+watch_interval_seconds = 30
+max_files = 5000
+max_file_bytes = 134217728
+follow_symlinks = false
+# Patterns are literal paths relative to the scanned root or directory prefixes ending in /**.
+exclude = [".git/**", "target/**", "node_modules/**", ".agent-gc/**", "tool-center/**", ".env"]
+
+[policy]
+# You may raise the minimum confidence up to 1.0.
+delete_confidence = 0.98
+promote_confidence = 0.95
+auto_promote = false

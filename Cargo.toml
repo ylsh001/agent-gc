@@ -5,6 +5,14 @@ edition = "2024"
 description = "Standalone lifecycle manager for AI task artifacts and promoted tools"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/ylsh001/agent-gc"
+keywords = ["ai", "cli", "artifacts", "workspace"]
+categories = ["command-line-utilities", "filesystem"]
+include = ["src/**", "migrations/**", "tests/**", "config.example.toml", "README.md", "LICENSE", "Cargo.lock", "Cargo.toml"]
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
 
 [dependencies]
 axum = "0.8"

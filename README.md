@@ -31,8 +31,11 @@ never receives file contents or unrestricted filesystem access.
 ```powershell
 $env:AGENT_GC_WORKSPACE = "$PWD/data/agent-gc"
 $env:AGENT_GC_BIND = "127.0.0.1:18086"
-cargo run
+cargo run -- serve
 ```
+
+Running `agent-gc` without a subcommand prints help and does not open a listener. The explicit
+`serve` command starts the HTTP compatibility adapter.
 
 Configuration:
 
@@ -84,6 +87,14 @@ agent-gc --json tool discover --root .\tools
 
 The current CLI slice shares the database, blob store, workspace scanner, and policy checks with the
 HTTP adapter. Tool Center publication and CLI promotion commands are the next implementation stage.
+
+## Releases
+
+Published binaries are available from the [GitHub Releases](https://github.com/ylsh001/agent-gc/releases)
+page for Windows x64, Linux x64, Intel macOS, and Apple Silicon macOS. Each archive includes the
+MIT license, this README, and `config.example.toml`. Verify the adjacent `.sha256` file before
+installing a downloaded archive. Release archives are built by GitHub Actions and carry GitHub
+artifact attestations.
 
 ## Endpoints
 

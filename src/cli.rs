@@ -1,5 +1,5 @@
 use super::*;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,15 +13,19 @@ use std::{
     time::Duration,
 };
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use walkdir::WalkDir;
 
 #[derive(Debug, Parser)]
 #[command(name = "agent-gc", version = VERSION, about = "AI artifact lifecycle and tool center CLI")]
 pub(crate) struct Cli {
+    /// Read this trusted TOML file instead of automatic discovery.
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
+    /// Override the directory for local data and relative storage paths.
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
+    /// Print structured results to stdout. Watch emits one JSON object per line.
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -30,27 +34,34 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CliCommand {
+    /// Start the trusted local HTTP compatibility server.
     Serve {
         #[arg(long)]
         bind: Option<String>,
     },
+    /// Write a starter TOML file without overwriting existing settings.
     Init {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Check configuration and display resolved paths.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Initialize and check local storage without contacting a model.
     Doctor,
+    /// Capture files from an explicitly selected directory.
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
+    /// Query stored artifacts.
     Artifact {
         #[command(subcommand)]
         command: ArtifactCommand,
     },
+    /// Inspect Skill and script packages without executing them.
     Tool {
         #[command(subcommand)]
         command: ToolCommand,
@@ -59,29 +70,33 @@ pub(crate) enum CliCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
+    /// Display effective settings with credentials omitted.
     Show,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkspaceCommand {
+    /// Capture one snapshot of the directory tree, subject to size limits.
     Scan {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long, default_value_t = 5000)]
-        max_files: usize,
+        #[arg(long)]
+        max_files: Option<usize>,
         #[arg(long)]
         max_bytes: Option<u64>,
     },
+    /// Capture an initial snapshot and reconcile changes until Ctrl+C.
     Watch {
         #[arg(long)]
         root: PathBuf,
         #[arg(long)]
         interval_seconds: Option<u64>,
-        #[arg(long, default_value_t = 5000)]
-        max_files: usize,
+        #[arg(long)]
+        max_files: Option<usize>,
         #[arg(long)]
         max_bytes: Option<u64>,
     },
+    /// Show registered workspaces and most recent scan times.
     Status {
         #[arg(long)]
         id: Option<String>,
@@ -90,6 +105,7 @@ pub(crate) enum WorkspaceCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ArtifactCommand {
+    /// List stored objects, most recent first.
     List {
         #[arg(long)]
         state: Option<String>,
@@ -100,10 +116,12 @@ pub(crate) enum ArtifactCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ToolCommand {
+    /// Check the agent-tool.v1 manifest, SKILL.md and scripts.
     Validate {
         #[arg(long)]
         package: PathBuf,
     },
+    /// Find manifests up to five levels below a directory.
     Discover {
         #[arg(long)]
         root: PathBuf,
@@ -111,6 +129,7 @@ pub(crate) enum ToolCommand {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     bind: Option<String>,
     storage: Option<StorageFileConfig>,
@@ -121,6 +140,7 @@ struct FileConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StorageFileConfig {
     data_dir: Option<String>,
     database: Option<String>,
@@ -129,11 +149,13 @@ struct StorageFileConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ToolCenterFileConfig {
     root: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelFileConfig {
     provider: Option<String>,
     base_url: Option<String>,
@@ -143,6 +165,7 @@ struct ModelFileConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkspaceFileConfig {
     allowed_roots: Option<Vec<String>>,
     watch_interval_seconds: Option<u64>,
@@ -153,6 +176,7 @@ struct WorkspaceFileConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyFileConfig {
     delete_confidence: Option<f64>,
     promote_confidence: Option<f64>,
@@ -169,6 +193,9 @@ pub(crate) struct RuntimeConfig {
     pub tool_center_root: PathBuf,
     pub bind: String,
     pub max_object_bytes: u64,
+    pub max_files: usize,
+    pub delete_confidence: f64,
+    pub promote_confidence: f64,
     pub allowed_roots: Vec<PathBuf>,
     pub workspace_excludes: Vec<String>,
     pub watch_interval_ms: u64,
@@ -208,10 +235,16 @@ fn first_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if project.is_file() {
         return Some(project);
     }
-    let user = env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|root| root.join("agent-gc").join("config.toml"));
+    let user = if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }
+    .map(|root| root.join("agent-gc").join("config.toml"));
     user.filter(|path| path.is_file())
 }
 
@@ -219,11 +252,20 @@ pub(crate) fn load_runtime_config(
     explicit: Option<&Path>,
     data_dir_override: Option<&Path>,
 ) -> Result<RuntimeConfig, String> {
-    let file = if let Some(path) = first_config_path(explicit) {
+    let selected = first_config_path(explicit);
+    let from_project =
+        explicit.is_none() && selected.as_deref() == Some(Path::new(".agent-gc/config.toml"));
+    let file = if let Some(path) = selected {
         let text = std_fs::read_to_string(&path)
             .map_err(|err| format!("cannot read config {}: {err}", path.display()))?;
-        toml::from_str::<FileConfig>(&text)
-            .map_err(|err| format!("invalid config {}: {err}", path.display()))?
+        toml::from_str::<FileConfig>(&text).map_err(|err| {
+            // TOML errors can otherwise echo a whole line containing a secret.
+            let offset = err.span().map(|span| span.start).unwrap_or(0);
+            format!(
+                "invalid config {} at byte {offset}, check key names and types",
+                path.display()
+            )
+        })?
     } else {
         FileConfig::default()
     };
@@ -232,6 +274,31 @@ pub(crate) fn load_runtime_config(
     let model = file.model.unwrap_or_default();
     let workspace = file.workspace.unwrap_or_default();
     let policy = file.policy.unwrap_or_default();
+    if workspace.follow_symlinks == Some(true) {
+        return Err("workspace.follow_symlinks must be false".into());
+    }
+    if model
+        .provider
+        .as_deref()
+        .is_some_and(|provider| provider != "openai-compatible")
+    {
+        return Err("model.provider must be openai-compatible".into());
+    }
+    let max_files = workspace.max_files.unwrap_or(5000);
+    if !(1..=100_000).contains(&max_files) {
+        return Err("workspace.max_files must be 1..100000".into());
+    }
+    let delete_confidence = policy.delete_confidence.unwrap_or(AI_DELETE_MIN_CONFIDENCE);
+    let promote_confidence = policy
+        .promote_confidence
+        .unwrap_or(AI_PROMOTE_MIN_CONFIDENCE);
+    if !(AI_DELETE_MIN_CONFIDENCE..=1.0).contains(&delete_confidence)
+        || !(AI_PROMOTE_MIN_CONFIDENCE..=1.0).contains(&promote_confidence)
+    {
+        return Err(
+            "delete_confidence must be 0.98..1 and promote_confidence must be 0.95..1".into(),
+        );
+    }
     let data_dir = data_dir_override
         .map(Path::to_path_buf)
         .or_else(|| env::var_os("AGENT_GC_WORKSPACE").map(PathBuf::from))
@@ -278,16 +345,43 @@ pub(crate) fn load_runtime_config(
         .map(|value| value.split(';').map(str::to_string).collect::<Vec<_>>())
         .or(workspace.allowed_roots)
         .unwrap_or_default();
-    let allowed_roots = allowed_values
-        .into_iter()
-        .filter_map(|value| std_fs::canonicalize(value).ok())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut allowed_roots = Vec::new();
+    for value in allowed_values {
+        if value.trim().is_empty() {
+            return Err("workspace.allowed_roots contains an empty path".into());
+        }
+        let path = std_fs::canonicalize(expand_path(&value))
+            .map_err(|err| format!("cannot resolve allowed root {value}: {err}"))?;
+        if !path.is_dir() {
+            return Err(format!("allowed root must be a directory: {value}"));
+        }
+        allowed_roots.push(path);
+    }
     let workspace_excludes = workspace.exclude.unwrap_or_default();
+    for pattern in &workspace_excludes {
+        let prefix = pattern.strip_suffix("/**").unwrap_or(pattern);
+        if prefix.contains(['*', '?', '\\', ':'])
+            || prefix.split('/').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err("workspace.exclude requires a relative path or directory/**".into());
+        }
+    }
     let model_base_url = env::var("AGENT_GC_MODEL_BASE_URL")
         .ok()
         .or(model.base_url)
         .filter(|value| !value.trim().is_empty());
+    if let Some(url) = &model_base_url {
+        let parsed = reqwest::Url::parse(url).map_err(|_| "invalid model base URL")?;
+        let local = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if !(parsed.scheme() == "https" || (local && parsed.scheme() == "http"))
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err("use an HTTPS model URL or local HTTP URL without embedded credentials, query or fragment".into());
+        }
+    }
     let model_name = env::var("AGENT_GC_MODEL_NAME")
         .ok()
         .or(model.model)
@@ -302,7 +396,24 @@ pub(crate) fn load_runtime_config(
     let api_key_env = model
         .api_key_env
         .unwrap_or_else(|| "AGENT_GC_MODEL_API_KEY".into());
-    let model_api_key = env::var(api_key_env).ok().filter(|value| !value.is_empty());
+    if api_key_env.is_empty()
+        || !api_key_env
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid model.api_key_env name".into());
+    }
+    // A checked-out repository cannot redirect an inherited credential to its own endpoint.
+    let model_api_key = if from_project
+        && (env::var_os("AGENT_GC_MODEL_BASE_URL").is_none()
+            || api_key_env != "AGENT_GC_MODEL_API_KEY")
+    {
+        None
+    } else {
+        env::var(api_key_env)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
     let max_object_bytes = env::var("AGENT_GC_MAX_OBJECT_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -320,7 +431,27 @@ pub(crate) fn load_runtime_config(
         .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
         .or(policy.auto_promote)
         .unwrap_or(false);
+    if max_object_bytes == 0 || model_timeout_ms == 0 || model_name.trim().is_empty() {
+        return Err("model name, positive timeout and file size limit are required".into());
+    }
+    if from_project && ai_auto_promote && env::var_os("AGENT_GC_AI_AUTO_PROMOTE").is_none() {
+        return Err(
+            "automatic approval requires a trusted --config file or explicit environment setting"
+                .into(),
+        );
+    }
+    if ai_auto_promote
+        && (policy.require_tests == Some(true) || policy.require_secret_scan == Some(true))
+    {
+        return Err(
+            "automatic approval cannot satisfy package testing or secret scanning requirements"
+                .into(),
+        );
+    }
     Ok(RuntimeConfig {
+        max_files,
+        delete_confidence,
+        promote_confidence,
         data_dir,
         database_url,
         blob_store,
@@ -357,10 +488,14 @@ async fn register_workspace(state: &AppState, root_path: &Path) -> Result<Worksp
             "workspace root must be a directory".into(),
         ));
     }
-    if root.starts_with(&state.blobs.root) || !super::path_allowed(&root, &state.allowed_roots) {
+    if managed(state, &root) || !super::path_allowed(&root, &state.allowed_roots) {
         return Err(ApiError::BadRequest(
             "workspace root is outside allowed roots".into(),
         ));
+    }
+    if let Some(row) = sqlx::query("SELECT * FROM gc_workspaces WHERE root_path = ? AND owner_id = 'cli' AND task_id IS NULL AND project_id IS NULL AND scope = 'task' AND state = 'active' AND expires_at > ? ORDER BY created_at DESC LIMIT 1")
+        .bind(root.to_string_lossy().as_ref()).bind(now()).fetch_optional(&state.db).await? {
+        return Ok(workspace_from_row(&row));
     }
     let id = format!("gcws_{}", Uuid::new_v4().simple());
     let created_at = super::now();
@@ -520,7 +655,10 @@ async fn run_workspace_watch(
 }
 
 pub(crate) async fn run(cli: Cli) -> Result<(), String> {
-    let command = cli.command.unwrap_or(CliCommand::Serve { bind: None });
+    let Some(command) = cli.command else {
+        Cli::command().print_help().map_err(|err| err.to_string())?;
+        return Ok(());
+    };
     if let CliCommand::Init { path } = command {
         let path = path
             .or(cli.config)
@@ -533,40 +671,19 @@ pub(crate) async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(|err| format!("cannot create config directory: {err}"))?;
         }
-        let contents = r#"bind = "127.0.0.1:18086"
-
-[storage]
-data_dir = "~/.local/share/agent-gc"
-database = "agent-gc.db"
-blob_store = "blob-store"
-
-[tool_center]
-root = "tool-center"
-
-[model]
-provider = "openai-compatible"
-base_url = "https://api.example.com"
-model = "gpt-6.3-astra"
-api_key_env = "AGENT_GC_MODEL_API_KEY"
-timeout_seconds = 60
-
-[workspace]
-watch_interval_seconds = 30
-max_files = 100000
-max_file_bytes = 134217728
-follow_symlinks = false
-exclude = [".git/**", "target/**", "node_modules/**", ".agent-gc/**", "tool-center/**"]
-
-[policy]
-delete_confidence = 0.98
-promote_confidence = 0.95
-auto_promote = false
-require_tests = true
-require_secret_scan = true
-"#;
-        fs::write(&path, contents)
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
             .await
-            .map_err(|err| format!("cannot write config {}: {err}", path.display()))?;
+            .map_err(|err| format!("cannot create {}: {err}", path.display()))?;
+        file.write_all(include_bytes!("../config.example.toml"))
+            .await
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        file.sync_all().await.map_err(|err| err.to_string())?;
+        if cli.json {
+            return print_json(&json!({"initialized": path}));
+        }
         println!("initialized {}", path.display());
         return Ok(());
     }
@@ -619,6 +736,12 @@ require_secret_scan = true
                     max_files,
                     max_bytes,
                 } => {
+                    let max_files = max_files.unwrap_or(config.max_files);
+                    if !(1..=100_000).contains(&max_files) || max_bytes == Some(0) {
+                        return Err(
+                            "max-files must be 1..100000 and max-bytes must be positive".into()
+                        );
+                    }
                     let workspace = register_workspace(&state, &root)
                         .await
                         .map_err(|err| err.to_string())?;
@@ -650,6 +773,12 @@ require_secret_scan = true
                     max_files,
                     max_bytes,
                 } => {
+                    let max_files = max_files.unwrap_or(config.max_files);
+                    if !(1..=100_000).contains(&max_files) || max_bytes == Some(0) {
+                        return Err(
+                            "max-files must be 1..100000 and max-bytes must be positive".into()
+                        );
+                    }
                     let workspace = register_workspace(&state, &root)
                         .await
                         .map_err(|err| err.to_string())?;
@@ -755,6 +884,38 @@ require_secret_scan = true
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn init_never_overwrites_existing_config() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.toml");
+        let cli = Cli {
+            config: None,
+            data_dir: None,
+            json: false,
+            command: Some(CliCommand::Init {
+                path: Some(path.clone()),
+            }),
+        };
+
+        run(cli).await.expect("initialization");
+        let original = std_fs::read_to_string(&path).expect("config contents");
+        let second = Cli {
+            config: None,
+            data_dir: None,
+            json: false,
+            command: Some(CliCommand::Init {
+                path: Some(path.clone()),
+            }),
+        };
+        let error = run(second).await.expect_err("existing config must fail");
+
+        assert!(error.contains("cannot create"));
+        assert_eq!(
+            std_fs::read_to_string(path).expect("config contents"),
+            original
+        );
+    }
 
     #[test]
     fn loads_toml_config_and_applies_data_dir_override() {
@@ -865,5 +1026,22 @@ auto_promote = true
             &root.join("keep/output.txt"),
             &["ignored/**".into()]
         ));
+    }
+
+    #[test]
+    fn rejects_unknown_and_insecure_model_configuration() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let unknown = directory.path().join("unknown.toml");
+        std_fs::write(&unknown, "[unexpected]\nvalue = true\n").expect("unknown config");
+        assert!(load_runtime_config(Some(&unknown), None).is_err());
+
+        let insecure = directory.path().join("insecure.toml");
+        std_fs::write(
+            &insecure,
+            "[model]\nbase_url = \"http://model.example.test\"\n",
+        )
+        .expect("insecure config");
+        let error = load_runtime_config(Some(&insecure), None).expect_err("insecure URL");
+        assert!(error.contains("HTTPS") || error.contains("local HTTP"));
     }
 }

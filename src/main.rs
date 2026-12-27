@@ -26,13 +26,13 @@ use std::{
 use thiserror::Error;
 use tokio::fs;
 use tower_http::trace::TraceLayer;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 mod cli;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PORT: u16 = 18086;
 const DEFAULT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const AI_DELETE_MIN_CONFIDENCE: f64 = 0.98;
@@ -47,6 +47,9 @@ struct AppState {
     model: Option<ModelClient>,
     allowed_roots: Vec<PathBuf>,
     workspace_excludes: Vec<String>,
+    managed_paths: Vec<PathBuf>,
+    delete_confidence: f64,
+    promote_confidence: f64,
     watch_interval_ms: u64,
     ai_auto_promote: bool,
 }
@@ -1012,11 +1015,32 @@ fn path_allowed(path: &FsPath, allowed_roots: &[PathBuf]) -> bool {
     allowed_roots.is_empty() || allowed_roots.iter().any(|root| path.starts_with(root))
 }
 
+fn managed(state: &AppState, path: &FsPath) -> bool {
+    state
+        .managed_paths
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
 fn relative_name(root: &FsPath, path: &FsPath) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+fn sensitive_filename(path: &FsPath) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                ".env" | ".netrc" | ".npmrc" | "id_rsa" | "id_ed25519"
+            ) || name.starts_with(".env.")
+                || name.ends_with(".pem")
+                || name.ends_with(".key")
+        })
 }
 
 fn skip_directory(path: &FsPath) -> bool {
@@ -1025,7 +1049,15 @@ fn skip_directory(path: &FsPath) -> bool {
         .is_some_and(|name| {
             matches!(
                 name,
-                ".git" | "target" | "node_modules" | "blob-store" | ".agent-gc"
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | "blob-store"
+                    | ".agent-gc"
+                    | "tool-center"
+                    | ".ssh"
+                    | ".aws"
+                    | ".gnupg"
             )
         })
 }
@@ -1050,7 +1082,7 @@ async fn create_workspace(
             "workspace root must be a directory".into(),
         ));
     }
-    if root.starts_with(&state.blobs.root) || !path_allowed(&root, &state.allowed_roots) {
+    if managed(&state, &root) || !path_allowed(&root, &state.allowed_roots) {
         return Err(ApiError::BadRequest(
             "workspace root is outside allowed roots".into(),
         ));
@@ -1107,6 +1139,19 @@ async fn capture_existing_file(
             "captured path is outside workspace roots".into(),
         ));
     }
+    if managed(state, &canonical)
+        || path_excluded(&root, &canonical, &state.workspace_excludes)
+        || canonical
+            .ancestors()
+            .take_while(|p| *p != root)
+            .any(skip_directory)
+        || sensitive_filename(&canonical)
+    {
+        return Ok(None);
+    }
+    if metadata.len() > state.max_object_bytes {
+        return Err(ApiError::TooLarge(state.max_object_bytes));
+    }
     let bytes = fs::read(&canonical).await.map_err(ApiError::io)?;
     if bytes.len() as u64 > state.max_object_bytes {
         return Err(ApiError::TooLarge(state.max_object_bytes));
@@ -1120,6 +1165,9 @@ async fn capture_existing_file(
         .fetch_optional(&state.db)
         .await?;
     let (object_id, state_value) = if let Some(row) = existing {
+        if operation == "scan" {
+            return Ok(None);
+        }
         (row.get::<String, _>("id"), "duplicate")
     } else {
         let object_id = format!("gcobj_{}", Uuid::new_v4().simple());
@@ -1201,6 +1249,14 @@ async fn scan_workspace_once(
     max_bytes: u64,
 ) -> Result<ScanView, ApiError> {
     let root = PathBuf::from(&workspace.root_path);
+    if std::fs::canonicalize(&root).map_err(ApiError::io)? != root
+        || !path_allowed(&root, &state.allowed_roots)
+        || managed(state, &root)
+    {
+        return Err(ApiError::BadRequest(
+            "workspace root has changed or is excluded".into(),
+        ));
+    }
     let mut result = ScanView {
         workspace_id: workspace.id.clone(),
         scanned_files: 0,
@@ -1214,7 +1270,8 @@ async fn scan_workspace_once(
         .filter_entry(|entry| {
             entry.depth() == 0
                 || !(entry.file_type().is_dir()
-                    && (skip_directory(entry.path())
+                    && (managed(state, entry.path())
+                        || skip_directory(entry.path())
                         || path_excluded(&root, entry.path(), &state.workspace_excludes)))
         })
     {
@@ -1229,7 +1286,10 @@ async fn scan_workspace_once(
         if !entry.file_type().is_file() {
             continue;
         }
-        if path_excluded(&root, entry.path(), &state.workspace_excludes) {
+        if managed(state, entry.path())
+            || sensitive_filename(entry.path())
+            || path_excluded(&root, entry.path(), &state.workspace_excludes)
+        {
             continue;
         }
         result.scanned_files += 1;
@@ -1237,14 +1297,17 @@ async fn scan_workspace_once(
             result.skipped_files += 1;
             continue;
         };
-        result.total_bytes = result.total_bytes.saturating_add(metadata.len());
-        if result.total_bytes > max_bytes || metadata.len() > state.max_object_bytes {
+        if metadata.len() > max_bytes - result.total_bytes
+            || metadata.len() > state.max_object_bytes
+        {
             result.skipped_files += 1;
             continue;
         }
+        result.total_bytes += metadata.len();
         match capture_existing_file(state, workspace, entry.path(), "scan", None).await {
             Ok(Some(_)) => result.captured_objects += 1,
-            Ok(None) | Err(_) => result.skipped_files += 1,
+            Ok(None) => result.skipped_files += 1,
+            Err(err) => return Err(err),
         }
     }
     sqlx::query("UPDATE gc_workspaces SET last_scan_at = ?, revision = revision + 1 WHERE id = ?")
@@ -1586,7 +1649,7 @@ async fn create_ai_promotion(
     tx.commit().await?;
 
     if state.ai_auto_promote
-        && action.confidence >= AI_PROMOTE_MIN_CONFIDENCE
+        && action.confidence >= state.promote_confidence
         && action.risk == "low"
     {
         let tool_ref = format!("agent-gc://tools/{}/{}", proposal.name, proposal.version);
@@ -1662,8 +1725,8 @@ async fn apply_ai_action_by_id(
     };
     match action.action.as_str() {
         "delete" => {
-            if action.confidence < AI_DELETE_MIN_CONFIDENCE {
-                return unsafe_reason("delete requires confidence >= 0.98").await;
+            if action.confidence < state.delete_confidence {
+                return unsafe_reason("delete requires the configured minimum confidence").await;
             }
             if action.risk != "low" {
                 return unsafe_reason("delete requires low model risk").await;
@@ -1796,8 +1859,11 @@ async fn apply_ai_action_by_id(
             if object.storage_ref.is_none() {
                 return unsafe_reason("tool promotion requires stored content").await;
             }
-            if action.confidence < AI_PROMOTE_MIN_CONFIDENCE || action.risk != "low" {
-                return unsafe_reason("promotion requires low risk and confidence >= 0.95").await;
+            if action.confidence < state.promote_confidence || action.risk != "low" {
+                return unsafe_reason(
+                    "promotion requires low risk and the configured minimum confidence",
+                )
+                .await;
             }
             let Some(proposal_value) = action.promotion.as_ref() else {
                 return unsafe_reason("promotion proposal is incomplete").await;
@@ -2401,15 +2467,15 @@ fn cleanup_root(state: &AppState, value: &str) -> Result<PathBuf, ApiError> {
             "cleanup root must be a directory".into(),
         ));
     }
-    let blob_root =
-        std::fs::canonicalize(&state.blobs.root).unwrap_or_else(|_| state.blobs.root.clone());
-    if root == blob_root
-        || root.starts_with(&blob_root)
-        || blob_root.starts_with(&root)
+    if managed(state, &root)
+        || state
+            .managed_paths
+            .iter()
+            .any(|path| path.starts_with(&root))
         || !path_allowed(&root, &state.allowed_roots)
     {
         return Err(ApiError::BadRequest(
-            "cleanup root is outside allowed roots or overlaps blob storage".into(),
+            "cleanup root is outside allowed roots or overlaps managed storage".into(),
         ));
     }
     Ok(root)
@@ -2606,7 +2672,8 @@ async fn path_sweep(
                     skipped += 1;
                     continue;
                 };
-                if canonical == root
+                if canonical != path
+                    || canonical == root
                     || !canonical.starts_with(&root)
                     || !path_allowed(&canonical, &state.allowed_roots)
                 {
@@ -2640,17 +2707,20 @@ async fn path_sweep(
                 }
                 if model_gate
                     && (candidate.model_action.as_deref() != Some("delete")
-                        || candidate.model_confidence.unwrap_or(0.0) < AI_DELETE_MIN_CONFIDENCE
+                        || candidate.model_confidence.unwrap_or(0.0) < state.delete_confidence
                         || candidate.model_risk.as_deref() != Some("low"))
                 {
                     skipped += 1;
                     continue;
                 }
-                let Ok((modified_at, _)) = path_stats(&canonical) else {
+                let Ok((modified_at, size)) = path_stats(&canonical) else {
                     skipped += 1;
                     continue;
                 };
-                if modified_at > cutoff_at {
+                if modified_at > cutoff_at
+                    || modified_at != candidate.modified_at
+                    || size != candidate.size
+                {
                     skipped += 1;
                     continue;
                 }
@@ -2807,7 +2877,10 @@ async fn init_state_with_config(config: &cli::RuntimeConfig) -> Result<AppState,
                     .map_err(|err| {
                         ApiError::Internal(format!("model client setup failed: {err}"))
                     })?,
-                base_url: base_url.trim_end_matches('/').to_string(),
+                base_url: base_url
+                    .trim_end_matches('/')
+                    .trim_end_matches("/v1")
+                    .to_string(),
                 api_key,
                 model: config.model_name.clone(),
             })
@@ -2818,7 +2891,20 @@ async fn init_state_with_config(config: &cli::RuntimeConfig) -> Result<AppState,
         }
         _ => None,
     };
+    let mut managed_paths = vec![blobs.root.clone()];
+    for path in [&config.data_dir, &config.tool_center_root] {
+        managed_paths.push(match fs::canonicalize(path).await {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(ApiError::io)?
+            }
+            Err(err) => return Err(ApiError::io(err)),
+        });
+    }
     Ok(AppState {
+        managed_paths,
+        delete_confidence: config.delete_confidence,
+        promote_confidence: config.promote_confidence,
         db,
         blobs,
         max_object_bytes: config.max_object_bytes,
@@ -2880,12 +2966,12 @@ async fn serve_http(state: AppState, bind: String) -> Result<(), String> {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             env::var("RUST_LOG").unwrap_or_else(|_| "agent_gc=info,tower_http=info".into()),
         )
         .init();
     if let Err(err) = cli::run(cli::Cli::parse()).await {
-        error!(error = %err, "agent-gc command failed");
         eprintln!("agent-gc: {err}");
         std::process::exit(1);
     }
@@ -2918,6 +3004,9 @@ mod tests {
             .expect("blob store");
         (
             AppState {
+                managed_paths: vec![blobs.root.clone()],
+                delete_confidence: AI_DELETE_MIN_CONFIDENCE,
+                promote_confidence: AI_PROMOTE_MIN_CONFIDENCE,
                 db,
                 blobs,
                 max_object_bytes: DEFAULT_MAX_BYTES,

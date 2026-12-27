@@ -4,4 +4,13 @@
 *.db-shm
 *.db-wal
 .env
+.env.*
+!.env.example
+/.agent-gc/
+/config.toml
+/dist/
+/artifacts/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 .DS_Store
