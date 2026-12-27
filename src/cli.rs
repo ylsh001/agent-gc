@@ -2,7 +2,7 @@ use super::*;
 use clap::{CommandFactory, Parser, Subcommand};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     env, fs as std_fs,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use walkdir::WalkDir;
 
 #[derive(Debug, Parser)]
@@ -65,6 +65,11 @@ pub(crate) enum CliCommand {
     Tool {
         #[command(subcommand)]
         command: ToolCommand,
+    },
+    /// Record and query file lineage and process relationships.
+    Lineage {
+        #[command(subcommand)]
+        command: LineageCommand,
     },
 }
 
@@ -128,6 +133,69 @@ pub(crate) enum ToolCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum LineageCommand {
+    /// Snapshot file metadata and content hashes below a root.
+    Scan {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        workspace_id: Option<String>,
+        #[arg(long)]
+        max_files: Option<usize>,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    /// Watch one or more configured roots and record changes.
+    Watch {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        interval_seconds: Option<u64>,
+        #[arg(long)]
+        max_files: Option<usize>,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        workspace_id: Option<String>,
+    },
+    /// Record one JSON event from a runner or stdin.
+    Record {
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
+    /// Query the graph around a path, task, process, or workspace.
+    Graph {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        workspace_id: Option<String>,
+        #[arg(long)]
+        process_id: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+    },
+    /// Query raw lineage evidence events.
+    Events {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        workspace_id: Option<String>,
+        #[arg(long)]
+        process_id: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -136,6 +204,7 @@ struct FileConfig {
     tool_center: Option<ToolCenterFileConfig>,
     model: Option<ModelFileConfig>,
     workspace: Option<WorkspaceFileConfig>,
+    lineage: Option<LineageFileConfig>,
     policy: Option<PolicyFileConfig>,
 }
 
@@ -177,6 +246,15 @@ struct WorkspaceFileConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LineageFileConfig {
+    roots: Option<Vec<String>>,
+    max_files: Option<usize>,
+    max_bytes: Option<u64>,
+    watch_interval_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyFileConfig {
     delete_confidence: Option<f64>,
     promote_confidence: Option<f64>,
@@ -198,6 +276,10 @@ pub(crate) struct RuntimeConfig {
     pub promote_confidence: f64,
     pub allowed_roots: Vec<PathBuf>,
     pub workspace_excludes: Vec<String>,
+    pub lineage_roots: Vec<PathBuf>,
+    pub lineage_max_files: usize,
+    pub lineage_max_bytes: u64,
+    pub lineage_watch_interval_ms: u64,
     pub watch_interval_ms: u64,
     pub model_base_url: Option<String>,
     pub model_name: String,
@@ -273,6 +355,7 @@ pub(crate) fn load_runtime_config(
     let tool_center = file.tool_center.unwrap_or_default();
     let model = file.model.unwrap_or_default();
     let workspace = file.workspace.unwrap_or_default();
+    let lineage = file.lineage.unwrap_or_default();
     let policy = file.policy.unwrap_or_default();
     if workspace.follow_symlinks == Some(true) {
         return Err("workspace.follow_symlinks must be false".into());
@@ -366,6 +449,36 @@ pub(crate) fn load_runtime_config(
             return Err("workspace.exclude requires a relative path or directory/**".into());
         }
     }
+    let max_object_bytes = env::var("AGENT_GC_MAX_OBJECT_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(workspace.max_file_bytes)
+        .unwrap_or(DEFAULT_MAX_BYTES);
+    let watch_interval_ms = env::var("AGENT_GC_WATCH_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(workspace
+            .watch_interval_seconds
+            .map(|value| value.saturating_mul(1000)))
+        .unwrap_or(10_000);
+    let lineage_values = lineage.roots.unwrap_or_default();
+    let mut lineage_roots = Vec::new();
+    for value in lineage_values {
+        let path = std_fs::canonicalize(expand_path(&value))
+            .map_err(|err| format!("cannot resolve lineage root {value}: {err}"))?;
+        if !path.is_dir() {
+            return Err(format!("lineage root must be a directory: {value}"));
+        }
+        lineage_roots.push(path);
+    }
+    let lineage_max_files = lineage.max_files.unwrap_or(max_files);
+    let lineage_max_bytes = lineage
+        .max_bytes
+        .unwrap_or(max_object_bytes.saturating_mul(8));
+    let lineage_watch_interval_ms = lineage
+        .watch_interval_seconds
+        .map(|value| value.saturating_mul(1000))
+        .unwrap_or(watch_interval_ms);
     let model_base_url = env::var("AGENT_GC_MODEL_BASE_URL")
         .ok()
         .or(model.base_url)
@@ -414,18 +527,6 @@ pub(crate) fn load_runtime_config(
             .ok()
             .filter(|value| !value.trim().is_empty())
     };
-    let max_object_bytes = env::var("AGENT_GC_MAX_OBJECT_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .or(workspace.max_file_bytes)
-        .unwrap_or(DEFAULT_MAX_BYTES);
-    let watch_interval_ms = env::var("AGENT_GC_WATCH_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .or(workspace
-            .watch_interval_seconds
-            .map(|value| value.saturating_mul(1000)))
-        .unwrap_or(10_000);
     let ai_auto_promote = env::var("AGENT_GC_AI_AUTO_PROMOTE")
         .ok()
         .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
@@ -463,6 +564,10 @@ pub(crate) fn load_runtime_config(
         max_object_bytes,
         allowed_roots,
         workspace_excludes,
+        lineage_roots,
+        lineage_max_files,
+        lineage_max_bytes,
+        lineage_watch_interval_ms,
         watch_interval_ms,
         model_base_url,
         model_name,
@@ -647,6 +752,94 @@ async fn run_workspace_watch(
                         .await
                         .map_err(|err| err.to_string())?;
                     if json_output { print_json(&result)?; } else { println!("scanned={} captured={} skipped={} bytes={}", result.scanned_files, result.captured_objects, result.skipped_files, result.total_bytes); }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_lineage_scan_command(
+    state: &super::AppState,
+    root: PathBuf,
+    task_id: Option<String>,
+    workspace_id: Option<String>,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Value, String> {
+    let response = super::lineage_scan(
+        State(state.clone()),
+        Json(super::LineageScanRequest {
+            root_path: root.to_string_lossy().to_string(),
+            workspace_id,
+            task_id,
+            max_files: Some(max_files),
+            max_bytes: Some(max_bytes),
+        }),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(response.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lineage_watch(
+    state: super::AppState,
+    roots: Vec<PathBuf>,
+    interval: Duration,
+    max_files: usize,
+    max_bytes: u64,
+    task_id: Option<String>,
+    workspace_id: Option<String>,
+    json_output: bool,
+) -> Result<(), String> {
+    if roots.is_empty() {
+        return Err("lineage watch needs --root or [lineage].roots".into());
+    }
+    let dirty = Arc::new(AtomicBool::new(true));
+    let dirty_callback = Arc::clone(&dirty);
+    let mut watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |result: notify::Result<Event>| {
+            if result.is_ok() {
+                dirty_callback.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|err| format!("cannot start lineage watcher: {err}"))?;
+    for root in &roots {
+        watcher
+            .watch(root, RecursiveMode::Recursive)
+            .map_err(|err| format!("cannot watch lineage root {}: {err}", root.display()))?;
+    }
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = ticker.tick() => {
+                // Reconcile every interval even when notify drops an OS event.
+                // The watcher only makes the next pass observable sooner.
+                let _changed = dirty.swap(false, Ordering::AcqRel);
+                for root in &roots {
+                    let result = run_lineage_scan_command(
+                        &state,
+                        root.clone(),
+                        task_id.clone(),
+                        workspace_id.clone(),
+                        max_files,
+                        max_bytes,
+                    ).await?;
+                    if json_output {
+                        print_json(&result)?;
+                    } else {
+                        let data = result.get("data").unwrap_or(&result);
+                        println!(
+                            "lineage root={} scanned={} observed={} skipped={} bytes={}",
+                            root.display(),
+                            data.get("scanned_files").and_then(Value::as_u64).unwrap_or(0),
+                            data.get("observed_files").and_then(Value::as_u64).unwrap_or(0),
+                            data.get("skipped_files").and_then(Value::as_u64).unwrap_or(0),
+                            data.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
+                        );
+                    }
                 }
             }
         }
@@ -839,6 +1032,121 @@ pub(crate) async fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|err| err.to_string())?;
                     let values: Vec<ObjectView> = rows.iter().map(super::object_from_row).collect();
                     print_json(&values)
+                }
+            }
+        }
+        CliCommand::Lineage { command } => {
+            let state = super::init_state_with_config(&config)
+                .await
+                .map_err(|err| err.to_string())?;
+            match command {
+                LineageCommand::Scan {
+                    root,
+                    task_id,
+                    workspace_id,
+                    max_files,
+                    max_bytes,
+                } => {
+                    let result = run_lineage_scan_command(
+                        &state,
+                        root,
+                        task_id,
+                        workspace_id,
+                        max_files.unwrap_or(config.lineage_max_files),
+                        max_bytes.unwrap_or(config.lineage_max_bytes),
+                    )
+                    .await?;
+                    print_json(&result)
+                }
+                LineageCommand::Record { input } => {
+                    let bytes = if let Some(path) = input {
+                        fs::read(path).await.map_err(|err| err.to_string())?
+                    } else {
+                        let mut bytes = Vec::new();
+                        tokio::io::stdin()
+                            .read_to_end(&mut bytes)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        bytes
+                    };
+                    let request: super::LineageEventRequest = serde_json::from_slice(&bytes)
+                        .map_err(|err| format!("invalid lineage event JSON: {err}"))?;
+                    let result = super::lineage_event(State(state), Json(request))
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    print_json(&result.0)
+                }
+                LineageCommand::Graph {
+                    path,
+                    task_id,
+                    workspace_id,
+                    process_id,
+                    limit,
+                } => {
+                    let result = super::lineage_graph(
+                        State(state),
+                        Query(super::LineageQuery {
+                            path: path.map(|value| value.to_string_lossy().to_string()),
+                            task_id,
+                            workspace_id,
+                            process_id,
+                            limit: Some(limit),
+                        }),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                    print_json(&result.0)
+                }
+                LineageCommand::Events {
+                    path,
+                    task_id,
+                    workspace_id,
+                    process_id,
+                    limit,
+                } => {
+                    let result = super::lineage_events(
+                        State(state),
+                        Query(super::LineageQuery {
+                            path: path.map(|value| value.to_string_lossy().to_string()),
+                            task_id,
+                            workspace_id,
+                            process_id,
+                            limit: Some(limit),
+                        }),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                    print_json(&result.0)
+                }
+                LineageCommand::Watch {
+                    root,
+                    interval_seconds,
+                    max_files,
+                    max_bytes,
+                    task_id,
+                    workspace_id,
+                } => {
+                    let roots = root.into_iter().collect::<Vec<_>>();
+                    let roots = if roots.is_empty() {
+                        config.lineage_roots.clone()
+                    } else {
+                        roots
+                    };
+                    run_lineage_watch(
+                        state,
+                        roots,
+                        interval_seconds
+                            .map(|seconds| Duration::from_secs(seconds.max(1)))
+                            .unwrap_or_else(|| {
+                                Duration::from_millis(config.lineage_watch_interval_ms.max(1000))
+                            }),
+                        max_files.unwrap_or(config.lineage_max_files),
+                        max_bytes.unwrap_or(config.lineage_max_bytes),
+                        task_id,
+                        workspace_id,
+                        cli.json,
+                    )
+                    .await
                 }
             }
         }

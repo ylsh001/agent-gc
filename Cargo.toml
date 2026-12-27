@@ -1,6 +1,6 @@
 [package]
 name = "agent-gc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Standalone lifecycle manager for AI task artifacts and promoted tools"
 license = "MIT"

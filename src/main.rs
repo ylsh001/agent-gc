@@ -385,6 +385,51 @@ struct CapturePathRequest {
     process_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct LineageProcessInput {
+    pid: i64,
+    parent_pid: Option<i64>,
+    started_at: Option<i64>,
+    executable: Option<String>,
+    command_line: Option<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LineageEventRequest {
+    #[serde(alias = "event_type")]
+    operation: String,
+    #[serde(default)]
+    path: Option<String>,
+    related_path: Option<String>,
+    file_id: Option<String>,
+    sha256: Option<String>,
+    size: Option<i64>,
+    workspace_id: Option<String>,
+    task_id: Option<String>,
+    source: Option<String>,
+    evidence: Option<Value>,
+    process: Option<LineageProcessInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LineageScanRequest {
+    root_path: String,
+    workspace_id: Option<String>,
+    task_id: Option<String>,
+    max_files: Option<usize>,
+    max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LineageQuery {
+    path: Option<String>,
+    task_id: Option<String>,
+    workspace_id: Option<String>,
+    process_id: Option<String>,
+    limit: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AiActionPlanRequest {
     max_objects: Option<i64>,
@@ -1208,6 +1253,27 @@ async fn capture_existing_file(
         .bind(state_value)
         .execute(&state.db)
         .await?;
+    lineage_record_event(
+        state,
+        LineageEventRequest {
+            operation: if operation == "scan" {
+                "observe".into()
+            } else {
+                operation.into()
+            },
+            path: Some(source_path.clone()),
+            related_path: None,
+            file_id: None,
+            sha256: Some(digest),
+            size: i64::try_from(bytes.len()).ok(),
+            workspace_id: Some(workspace.id.clone()),
+            task_id: workspace.task_id.clone(),
+            source: Some("workspace-capture".into()),
+            evidence: Some(json!({"operation": operation})),
+            process: None,
+        },
+    )
+    .await?;
     Ok(Some(object_id))
 }
 
@@ -1239,6 +1305,363 @@ async fn capture_path(
     .await?;
     Ok(Json(
         json!({"ok": true, "data": {"workspace_id": id, "captured": object_id.is_some(), "object_id": object_id}}),
+    ))
+}
+
+fn lineage_operation_valid(operation: &str) -> bool {
+    matches!(
+        operation,
+        "observe"
+            | "read"
+            | "create"
+            | "write"
+            | "modify"
+            | "delete"
+            | "copy"
+            | "derive"
+            | "import"
+            | "include"
+            | "rename"
+            | "process_spawn"
+    )
+}
+
+fn lineage_path(value: &str, cwd: Option<&str>) -> Result<PathBuf, ApiError> {
+    let input = PathBuf::from(value);
+    let input = if input.is_absolute() {
+        input
+    } else if let Some(cwd) = cwd {
+        PathBuf::from(cwd).join(input)
+    } else {
+        std::env::current_dir().map_err(ApiError::io)?.join(input)
+    };
+    match std::fs::canonicalize(&input) {
+        Ok(path) => Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(&input).map_err(ApiError::io)
+        }
+        Err(err) => Err(ApiError::io(err)),
+    }
+}
+
+async fn lineage_validate_workspace(
+    state: &AppState,
+    workspace_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(workspace_id) = workspace_id
+        && sqlx::query("SELECT 1 FROM gc_workspaces WHERE id = ?")
+            .bind(workspace_id)
+            .fetch_optional(&state.db)
+            .await?
+            .is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "lineage workspace does not exist".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn lineage_upsert_process(
+    state: &AppState,
+    process: &LineageProcessInput,
+    workspace_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<String, ApiError> {
+    if process.pid <= 0 {
+        return Err(ApiError::BadRequest("process pid must be positive".into()));
+    }
+    let observed = now();
+    let started_at = process.started_at.unwrap_or(observed);
+    let id = format!("gcproc_{}_{}", process.pid, started_at);
+    sqlx::query("INSERT INTO gc_lineage_processes(id, pid, parent_pid, started_at, executable, command_line, cwd, task_id, workspace_id, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pid, started_at) DO UPDATE SET parent_pid = COALESCE(excluded.parent_pid, gc_lineage_processes.parent_pid), executable = COALESCE(excluded.executable, gc_lineage_processes.executable), command_line = COALESCE(excluded.command_line, gc_lineage_processes.command_line), cwd = COALESCE(excluded.cwd, gc_lineage_processes.cwd), task_id = COALESCE(excluded.task_id, gc_lineage_processes.task_id), workspace_id = COALESCE(excluded.workspace_id, gc_lineage_processes.workspace_id), last_seen = excluded.last_seen")
+        .bind(&id)
+        .bind(process.pid)
+        .bind(process.parent_pid)
+        .bind(started_at)
+        .bind(&process.executable)
+        .bind(&process.command_line)
+        .bind(&process.cwd)
+        .bind(task_id)
+        .bind(workspace_id)
+        .bind(observed)
+        .bind(observed)
+        .execute(&state.db)
+        .await?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lineage_upsert_file(
+    state: &AppState,
+    path: &FsPath,
+    file_id: Option<&str>,
+    sha256: Option<&str>,
+    size: Option<i64>,
+    operation: &str,
+    workspace_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<(String, Option<String>), ApiError> {
+    let canonical = path.to_string_lossy().to_string();
+    let observed = now();
+    let previous =
+        sqlx::query("SELECT id, current_sha256 FROM gc_lineage_files WHERE canonical_path = ?")
+            .bind(&canonical)
+            .fetch_optional(&state.db)
+            .await?;
+    let (id, previous_sha256) = if let Some(row) = previous {
+        let id: String = row.get("id");
+        let previous_sha256 = row.get::<Option<String>, _>("current_sha256");
+        sqlx::query("UPDATE gc_lineage_files SET display_path = ?, file_id = COALESCE(?, file_id), current_sha256 = COALESCE(?, current_sha256), current_size = COALESCE(?, current_size), workspace_id = COALESCE(?, workspace_id), task_id = COALESCE(?, task_id), last_seen = ?, deleted_at = CASE WHEN ? = 'delete' THEN ? ELSE NULL END, last_operation = ? WHERE id = ?")
+            .bind(&canonical).bind(file_id).bind(sha256).bind(size).bind(workspace_id).bind(task_id)
+            .bind(observed).bind(operation).bind(observed).bind(operation).bind(&id)
+            .execute(&state.db).await?;
+        (id, previous_sha256)
+    } else {
+        let id = format!("gcfile_{}", Uuid::new_v4().simple());
+        sqlx::query("INSERT INTO gc_lineage_files(id, canonical_path, display_path, file_id, current_sha256, current_size, workspace_id, task_id, first_seen, last_seen, deleted_at, last_operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&id).bind(&canonical).bind(&canonical).bind(file_id).bind(sha256).bind(size)
+            .bind(workspace_id).bind(task_id).bind(observed).bind(observed)
+            .bind(if operation == "delete" { Some(observed) } else { None }).bind(operation)
+            .execute(&state.db).await?;
+        (id, None)
+    };
+    if let (Some(sha256), Some(size)) = (sha256, size) {
+        let content_id = format!(
+            "gccontent_{}",
+            hex::encode(Sha256::digest(sha256.as_bytes()))
+        );
+        sqlx::query("INSERT INTO gc_lineage_contents(id, sha256, size, first_seen, last_seen) VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256, size) DO UPDATE SET last_seen = excluded.last_seen")
+            .bind(&content_id).bind(sha256).bind(size).bind(observed).bind(observed)
+            .execute(&state.db).await?;
+        insert_lineage_edge(
+            state,
+            "file",
+            &id,
+            "content",
+            &content_id,
+            "contains",
+            None,
+            None,
+            1.0,
+            json!({"sha256": sha256}),
+        )
+        .await?;
+    }
+    Ok((id, previous_sha256))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_lineage_edge(
+    state: &AppState,
+    from_kind: &str,
+    from_id: &str,
+    to_kind: &str,
+    to_id: &str,
+    relation: &str,
+    process_id: Option<&str>,
+    event_id: Option<&str>,
+    confidence: f64,
+    evidence: Value,
+) -> Result<(), ApiError> {
+    sqlx::query("INSERT OR IGNORE INTO gc_lineage_edges(id, from_kind, from_id, to_kind, to_id, relation, process_id, event_id, confidence, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(format!("gcedge_{}", Uuid::new_v4().simple())).bind(from_kind).bind(from_id).bind(to_kind).bind(to_id)
+        .bind(relation).bind(process_id).bind(event_id).bind(confidence.clamp(0.0, 1.0)).bind(evidence.to_string()).bind(now())
+        .execute(&state.db).await?;
+    Ok(())
+}
+
+async fn lineage_record_event(
+    state: &AppState,
+    request: LineageEventRequest,
+) -> Result<Value, ApiError> {
+    if !lineage_operation_valid(&request.operation) {
+        return Err(ApiError::BadRequest("unsupported lineage operation".into()));
+    }
+    lineage_validate_workspace(state, request.workspace_id.as_deref()).await?;
+    let cwd = request
+        .process
+        .as_ref()
+        .and_then(|process| process.cwd.as_deref());
+    let path = request
+        .path
+        .as_deref()
+        .map(|path| lineage_path(path, cwd))
+        .transpose()?;
+    if path.is_none() && request.operation != "process_spawn" {
+        return Err(ApiError::BadRequest(
+            "lineage path is required for this operation".into(),
+        ));
+    }
+    if let Some(path) = path.as_ref()
+        && !path_allowed(path, &state.allowed_roots)
+    {
+        return Err(ApiError::BadRequest(
+            "lineage path is outside allowed roots".into(),
+        ));
+    }
+    let related = request
+        .related_path
+        .as_deref()
+        .map(|path| lineage_path(path, cwd))
+        .transpose()?;
+    if path.is_none() && related.is_some() {
+        return Err(ApiError::BadRequest(
+            "related_path requires a file path".into(),
+        ));
+    }
+    let process_id = if let Some(process) = request.process.as_ref() {
+        Some(
+            lineage_upsert_process(
+                state,
+                process,
+                request.workspace_id.as_deref(),
+                request.task_id.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let (file_id, previous_sha256) = if let Some(path) = path.as_ref() {
+        let (file_id, previous_sha256) = lineage_upsert_file(
+            state,
+            path,
+            request.file_id.as_deref(),
+            request.sha256.as_deref(),
+            request.size,
+            &request.operation,
+            request.workspace_id.as_deref(),
+            request.task_id.as_deref(),
+        )
+        .await?;
+        (Some(file_id), previous_sha256)
+    } else {
+        (None, None)
+    };
+    let event_id = format!("gclineage_{}", Uuid::new_v4().simple());
+    let evidence = request.evidence.unwrap_or_else(|| json!({}));
+    sqlx::query("INSERT INTO gc_lineage_events(id, operation, canonical_path, related_path, file_id, sha256, size, previous_sha256, process_id, workspace_id, task_id, source, evidence_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&event_id).bind(&request.operation).bind(path.as_ref().map(|path| path.to_string_lossy().to_string())).bind(related.as_ref().map(|path| path.to_string_lossy().to_string()))
+        .bind(file_id.as_deref()).bind(request.sha256.as_deref()).bind(request.size).bind(&previous_sha256).bind(process_id.as_deref())
+        .bind(request.workspace_id.as_deref()).bind(request.task_id.as_deref()).bind(request.source.as_deref().unwrap_or("runner"))
+        .bind(evidence.to_string()).bind(now()).execute(&state.db).await?;
+    if let Some(process_id) = process_id.as_deref() {
+        if let Some(file_id) = file_id.as_deref() {
+            insert_lineage_edge(
+                state,
+                "process",
+                process_id,
+                "file",
+                file_id,
+                &request.operation,
+                Some(process_id),
+                Some(&event_id),
+                1.0,
+                json!({"source": request.source.as_deref().unwrap_or("runner")}),
+            )
+            .await?;
+        }
+        if let Some(parent_pid) = request
+            .process
+            .as_ref()
+            .and_then(|process| process.parent_pid)
+            && let Some(parent_id) = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM gc_lineage_processes WHERE pid = ? ORDER BY last_seen DESC LIMIT 1",
+            )
+            .bind(parent_pid)
+            .fetch_optional(&state.db)
+            .await?
+        {
+            insert_lineage_edge(
+                state,
+                "process",
+                &parent_id,
+                "process",
+                process_id,
+                "spawned",
+                None,
+                Some(&event_id),
+                1.0,
+                json!({"parent_pid": parent_pid}),
+            )
+            .await?;
+        }
+    }
+    if let Some(related) = related {
+        let file_id = file_id
+            .as_deref()
+            .ok_or_else(|| ApiError::BadRequest("related_path requires a file path".into()))?;
+        let (related_id, _) = lineage_upsert_file(
+            state,
+            &related,
+            None,
+            None,
+            None,
+            "observe",
+            request.workspace_id.as_deref(),
+            request.task_id.as_deref(),
+        )
+        .await?;
+        let relation = match request.operation.as_str() {
+            "copy" => "copied_to",
+            "rename" => "moved_to",
+            _ => "derived_to",
+        };
+        insert_lineage_edge(
+            state,
+            "file",
+            &related_id,
+            "file",
+            file_id,
+            relation,
+            process_id.as_deref(),
+            Some(&event_id),
+            if request.operation == "copy" {
+                0.98
+            } else {
+                0.9
+            },
+            json!({"operation": request.operation}),
+        )
+        .await?;
+    }
+    if let (Some(sha256), Some(file_id)) = (request.sha256.as_deref(), file_id.as_deref()) {
+        for row in sqlx::query(
+            "SELECT id FROM gc_lineage_files WHERE current_sha256 = ? AND id != ? LIMIT 100",
+        )
+        .bind(sha256)
+        .bind(file_id)
+        .fetch_all(&state.db)
+        .await?
+        {
+            let other_id: String = row.get("id");
+            insert_lineage_edge(
+                state,
+                "file",
+                &other_id,
+                "file",
+                file_id,
+                "same_content",
+                process_id.as_deref(),
+                Some(&event_id),
+                0.99,
+                json!({"sha256": sha256}),
+            )
+            .await?;
+        }
+    }
+    Ok(
+        json!({"event_id": event_id, "file_id": file_id, "process_id": process_id, "path": path, "previous_sha256": previous_sha256}),
+    )
+}
+
+async fn lineage_event(
+    State(state): State<AppState>,
+    Json(request): Json<LineageEventRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        json!({"ok": true, "data": lineage_record_event(&state, request).await?}),
     ))
 }
 
@@ -1318,6 +1741,159 @@ async fn scan_workspace_once(
     Ok(result)
 }
 
+async fn lineage_scan(
+    State(state): State<AppState>,
+    Json(request): Json<LineageScanRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let root = lineage_path(&request.root_path, None)?;
+    if !root.is_dir() || managed(&state, &root) || !path_allowed(&root, &state.allowed_roots) {
+        return Err(ApiError::BadRequest(
+            "lineage root is outside allowed roots".into(),
+        ));
+    }
+    let max_files = request.max_files.unwrap_or(5000).clamp(1, 100_000);
+    let max_bytes = request
+        .max_bytes
+        .unwrap_or(state.max_object_bytes.saturating_mul(8));
+    let mut scanned = 0usize;
+    let mut observed = 0usize;
+    let mut skipped = 0usize;
+    let mut bytes = 0u64;
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !(entry.file_type().is_dir() && skip_directory(entry.path()))
+        })
+    {
+        if scanned >= max_files {
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() || sensitive_filename(entry.path()) {
+            continue;
+        }
+        scanned += 1;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if metadata.len() > max_bytes.saturating_sub(bytes) {
+            skipped += 1;
+            continue;
+        }
+        bytes += metadata.len();
+        let sha256 = if metadata.len() <= state.max_object_bytes {
+            Some(hex::encode(Sha256::digest(
+                fs::read(entry.path()).await.map_err(ApiError::io)?,
+            )))
+        } else {
+            None
+        };
+        let result = lineage_record_event(
+            &state,
+            LineageEventRequest {
+                operation: "observe".into(),
+                path: Some(entry.path().to_string_lossy().to_string()),
+                related_path: None,
+                file_id: None,
+                sha256,
+                size: i64::try_from(metadata.len()).ok(),
+                workspace_id: request.workspace_id.clone(),
+                task_id: request.task_id.clone(),
+                source: Some("snapshot".into()),
+                evidence: Some(json!({"root": root})),
+                process: None,
+            },
+        )
+        .await;
+        match result {
+            Ok(_) => observed += 1,
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok(Json(
+        json!({"ok": true, "data": {"root": root, "scanned_files": scanned, "observed_files": observed, "skipped_files": skipped, "total_bytes": bytes}}),
+    ))
+}
+
+async fn lineage_graph(
+    State(state): State<AppState>,
+    Query(query): Query<LineageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = query
+        .path
+        .as_deref()
+        .map(|path| lineage_path(path, None))
+        .transpose()?
+        .map(|path| path.to_string_lossy().to_string());
+    let limit = query.limit.unwrap_or(500).clamp(1, 5000);
+    let files = sqlx::query("SELECT id, canonical_path, display_path, file_id, current_sha256, current_size, workspace_id, task_id, first_seen, last_seen, deleted_at, last_operation FROM gc_lineage_files WHERE (? IS NULL OR canonical_path = ?) AND (? IS NULL OR task_id = ?) AND (? IS NULL OR workspace_id = ?) ORDER BY last_seen DESC LIMIT ?")
+        .bind(&path).bind(&path).bind(&query.task_id).bind(&query.task_id).bind(&query.workspace_id).bind(&query.workspace_id)
+        .bind(limit).fetch_all(&state.db).await
+        .map_err(|err| ApiError::Internal(format!("lineage graph files query: {err}")))?;
+    let processes = sqlx::query("SELECT id, pid, parent_pid, started_at, executable, command_line, cwd, task_id, workspace_id, first_seen, last_seen FROM gc_lineage_processes WHERE (? IS NULL OR id = ?) AND (? IS NULL OR task_id = ?) AND (? IS NULL OR workspace_id = ?) ORDER BY last_seen DESC LIMIT ?")
+        .bind(&query.process_id).bind(&query.process_id).bind(&query.task_id).bind(&query.task_id).bind(&query.workspace_id).bind(&query.workspace_id).bind(limit).fetch_all(&state.db).await
+        .map_err(|err| ApiError::Internal(format!("lineage graph processes query: {err}")))?;
+    let edges = sqlx::query("SELECT e.id, e.from_kind, e.from_id, e.to_kind, e.to_id, e.relation, e.process_id, e.event_id, e.confidence, e.evidence_json, e.created_at FROM gc_lineage_edges e WHERE (? IS NULL OR e.from_id IN (SELECT id FROM gc_lineage_files WHERE canonical_path = ?) OR e.to_id IN (SELECT id FROM gc_lineage_files WHERE canonical_path = ?)) AND (? IS NULL OR e.from_id IN (SELECT id FROM gc_lineage_processes WHERE task_id = ?) OR e.to_id IN (SELECT id FROM gc_lineage_processes WHERE task_id = ?) OR e.from_id IN (SELECT id FROM gc_lineage_files WHERE task_id = ?) OR e.to_id IN (SELECT id FROM gc_lineage_files WHERE task_id = ?)) AND (? IS NULL OR e.from_id IN (SELECT id FROM gc_lineage_processes WHERE workspace_id = ?) OR e.to_id IN (SELECT id FROM gc_lineage_processes WHERE workspace_id = ?) OR e.from_id IN (SELECT id FROM gc_lineage_files WHERE workspace_id = ?) OR e.to_id IN (SELECT id FROM gc_lineage_files WHERE workspace_id = ?)) AND (? IS NULL OR e.process_id = ? OR e.from_id = ? OR e.to_id = ?) ORDER BY e.created_at DESC LIMIT ?")
+        .bind(&path).bind(&path).bind(&path)
+        .bind(&query.task_id).bind(&query.task_id).bind(&query.task_id).bind(&query.task_id).bind(&query.task_id)
+        .bind(&query.workspace_id).bind(&query.workspace_id).bind(&query.workspace_id).bind(&query.workspace_id).bind(&query.workspace_id)
+        .bind(&query.process_id).bind(&query.process_id).bind(&query.process_id).bind(&query.process_id).bind(limit).fetch_all(&state.db).await
+        .map_err(|err| ApiError::Internal(format!("lineage graph edges query: {err}")))?;
+    let files_json = files.iter().map(|row| json!({
+        "id": row.get::<String, _>("id"), "path": row.get::<String, _>("canonical_path"), "sha256": row.get::<Option<String>, _>("current_sha256"),
+        "size": row.get::<Option<i64>, _>("current_size"), "workspace_id": row.get::<Option<String>, _>("workspace_id"), "task_id": row.get::<Option<String>, _>("task_id"),
+        "first_seen": row.get::<i64, _>("first_seen"), "last_seen": row.get::<i64, _>("last_seen"), "deleted_at": row.get::<Option<i64>, _>("deleted_at"), "last_operation": row.get::<String, _>("last_operation")
+    })).collect::<Vec<_>>();
+    let processes_json = processes.iter().map(|row| json!({
+        "id": row.get::<String, _>("id"), "pid": row.get::<i64, _>("pid"), "parent_pid": row.get::<Option<i64>, _>("parent_pid"),
+        "started_at": row.get::<i64, _>("started_at"), "executable": row.get::<Option<String>, _>("executable"), "command_line": row.get::<Option<String>, _>("command_line"),
+        "cwd": row.get::<Option<String>, _>("cwd"), "task_id": row.get::<Option<String>, _>("task_id"), "workspace_id": row.get::<Option<String>, _>("workspace_id"),
+        "first_seen": row.get::<i64, _>("first_seen"), "last_seen": row.get::<i64, _>("last_seen")
+    })).collect::<Vec<_>>();
+    let edges_json = edges.iter().map(|row| json!({
+        "id": row.get::<String, _>("id"), "from_kind": row.get::<String, _>("from_kind"), "from_id": row.get::<String, _>("from_id"),
+        "to_kind": row.get::<String, _>("to_kind"), "to_id": row.get::<String, _>("to_id"), "relation": row.get::<String, _>("relation"),
+        "process_id": row.get::<Option<String>, _>("process_id"), "event_id": row.get::<Option<String>, _>("event_id"), "confidence": row.get::<f64, _>("confidence"),
+        "evidence": serde_json::from_str::<Value>(&row.get::<String, _>("evidence_json")).unwrap_or_else(|_| json!({})), "created_at": row.get::<i64, _>("created_at")
+    })).collect::<Vec<_>>();
+    Ok(Json(
+        json!({"ok": true, "data": {"files": files_json, "processes": processes_json, "edges": edges_json}}),
+    ))
+}
+
+async fn lineage_events(
+    State(state): State<AppState>,
+    Query(query): Query<LineageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = query
+        .path
+        .as_deref()
+        .map(|path| lineage_path(path, None))
+        .transpose()?
+        .map(|path| path.to_string_lossy().to_string());
+    let limit = query.limit.unwrap_or(500).clamp(1, 5000);
+    let rows = sqlx::query("SELECT id, operation, canonical_path, related_path, file_id, sha256, size, previous_sha256, process_id, workspace_id, task_id, source, evidence_json, observed_at FROM gc_lineage_events WHERE (? IS NULL OR canonical_path = ? OR related_path = ?) AND (? IS NULL OR task_id = ?) AND (? IS NULL OR workspace_id = ?) AND (? IS NULL OR process_id = ?) ORDER BY observed_at DESC LIMIT ?")
+        .bind(&path).bind(&path).bind(&path).bind(&query.task_id).bind(&query.task_id).bind(&query.workspace_id).bind(&query.workspace_id).bind(&query.process_id).bind(limit).fetch_all(&state.db).await?;
+    let events = rows.iter().map(|row| json!({
+        "id": row.get::<String, _>("id"), "operation": row.get::<String, _>("operation"), "path": row.get::<Option<String>, _>("canonical_path"), "related_path": row.get::<Option<String>, _>("related_path"),
+        "file_id": row.get::<Option<String>, _>("file_id"), "sha256": row.get::<Option<String>, _>("sha256"), "size": row.get::<Option<i64>, _>("size"), "previous_sha256": row.get::<Option<String>, _>("previous_sha256"),
+        "process_id": row.get::<Option<String>, _>("process_id"), "workspace_id": row.get::<Option<String>, _>("workspace_id"), "task_id": row.get::<Option<String>, _>("task_id"), "source": row.get::<String, _>("source"),
+        "evidence": serde_json::from_str::<Value>(&row.get::<String, _>("evidence_json")).unwrap_or_else(|_| json!({})), "observed_at": row.get::<i64, _>("observed_at")
+    })).collect::<Vec<_>>();
+    Ok(Json(json!({"ok": true, "data": {"events": events}})))
+}
+
 async fn scan_workspace(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1342,7 +1918,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "module": "agent-gc",
         "version": VERSION,
         "description": "AI task artifact cleanup and tool promotion",
-        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture", "model-actions"],
+        "capabilities": ["artifact-lifecycle", "tool-promotion", "sweep-preview", "workspace-scan", "path-capture", "lineage-graph", "process-call-chain", "model-actions"],
         "model_review": state.model.is_some(),
         "model_actions": state.model.is_some(),
         "model_name": state.model.as_ref().map(|model| model.model.clone()),
@@ -2838,6 +3414,9 @@ fn build_router(state: AppState) -> Router {
         .route("/workspaces/{id}", get(get_workspace))
         .route("/workspaces/{id}/scan", post(scan_workspace))
         .route("/workspaces/{id}/capture", post(capture_path))
+        .route("/lineage/events", post(lineage_event).get(lineage_events))
+        .route("/lineage/scan", post(lineage_scan))
+        .route("/lineage/graph", get(lineage_graph))
         .route("/ai-actions", get(list_ai_actions))
         .route("/ai-actions/plan", post(ai_action_plan))
         .route("/ai-actions/run", post(ai_action_plan))
@@ -3083,6 +3662,7 @@ mod tests {
             .to_string();
 
         let response = app
+            .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -3942,5 +4522,205 @@ mod tests {
         assert_eq!(body_json(response).await["data"]["deleted_count"], 1);
         assert!(!root.join("empty-group").exists());
         assert!(root.join("active-group").exists());
+    }
+
+    #[tokio::test]
+    async fn lineage_records_file_content_process_and_parent_edges() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("lineage");
+        std::fs::create_dir_all(&root).expect("lineage root");
+        let input = root.join("input.txt");
+        let output = root.join("output.txt");
+        std::fs::write(&input, "same content").expect("input");
+        std::fs::write(&output, "same content").expect("output");
+        let app = build_router(state);
+        let event = |operation: &str,
+                     path: &std::path::Path,
+                     related_path: Option<&std::path::Path>,
+                     pid: i64,
+                     parent_pid: Option<i64>| {
+            let process = json!({
+                "pid": pid,
+                "parent_pid": parent_pid,
+                "started_at": 1,
+                "executable": "python",
+                "command_line": "python build.py",
+                "cwd": root
+            });
+            let body = json!({
+                "operation": operation,
+                "path": path,
+                "related_path": related_path,
+                "sha256": hex::encode(Sha256::digest(b"same content")),
+                "size": 12,
+                "task_id": "task-lineage",
+                "source": "runner",
+                "process": process
+            });
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/lineage/events")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).expect("event json")))
+                .expect("event request")
+        };
+        let response = app
+            .clone()
+            .oneshot(event("read", &input, None, 100, None))
+            .await
+            .expect("parent event");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(event("copy", &output, Some(&input), 101, Some(100)))
+            .await
+            .expect("child event");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/lineage/graph?task_id=task-lineage")
+                    .body(Body::empty())
+                    .expect("graph request"),
+            )
+            .await
+            .expect("graph");
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["files"].as_array().expect("files").len(), 2);
+        let edges = body["data"]["edges"].as_array().expect("edges");
+        assert!(edges.iter().any(|edge| edge["relation"] == "read"));
+        assert!(edges.iter().any(|edge| edge["relation"] == "copied_to"));
+        assert!(edges.iter().any(|edge| edge["relation"] == "same_content"));
+        assert!(edges.iter().any(|edge| edge["relation"] == "spawned"));
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/lineage/graph?process_id=gcproc_101_1")
+                    .body(Body::empty())
+                    .expect("process graph request"),
+            )
+            .await
+            .expect("process graph");
+        let process_body = body_json(response).await;
+        let process_edges = process_body["data"]["edges"]
+            .as_array()
+            .expect("process edges");
+        assert!(
+            process_edges
+                .iter()
+                .any(|edge| edge["relation"] == "spawned")
+        );
+    }
+
+    #[tokio::test]
+    async fn lineage_scan_is_bounded_and_skips_sensitive_files() {
+        let (state, dir) = test_state().await;
+        let root = dir.path().join("scan-root");
+        std::fs::create_dir_all(&root).expect("scan root");
+        std::fs::write(root.join("visible.txt"), "visible").expect("visible");
+        std::fs::write(root.join(".env"), "SECRET=do-not-read").expect("secret");
+        let response = lineage_scan(
+            State(state),
+            Json(LineageScanRequest {
+                root_path: root.to_string_lossy().to_string(),
+                workspace_id: None,
+                task_id: Some("task-scan".into()),
+                max_files: Some(10),
+                max_bytes: Some(1024),
+            }),
+        )
+        .await
+        .expect("lineage scan");
+        assert_eq!(response.0["data"]["observed_files"], 1);
+        assert_eq!(response.0["data"]["scanned_files"], 1);
+    }
+
+    #[tokio::test]
+    async fn lineage_rejects_unknown_operations_and_invalid_process_ids() {
+        let (state, dir) = test_state().await;
+        let path = dir.path().join("event.txt");
+        std::fs::write(&path, "event").expect("event file");
+        let error = lineage_record_event(
+            &state,
+            LineageEventRequest {
+                operation: "destroy_everything".into(),
+                path: Some(path.to_string_lossy().to_string()),
+                related_path: None,
+                file_id: None,
+                sha256: None,
+                size: None,
+                workspace_id: None,
+                task_id: None,
+                source: None,
+                evidence: None,
+                process: None,
+            },
+        )
+        .await
+        .expect_err("unknown operation must fail");
+        assert!(matches!(error, ApiError::BadRequest(_)));
+        let error = lineage_record_event(
+            &state,
+            LineageEventRequest {
+                operation: "read".into(),
+                path: Some(path.to_string_lossy().to_string()),
+                related_path: None,
+                file_id: None,
+                sha256: None,
+                size: None,
+                workspace_id: None,
+                task_id: None,
+                source: None,
+                evidence: None,
+                process: Some(LineageProcessInput {
+                    pid: 0,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect_err("zero pid must fail");
+        assert!(matches!(error, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn lineage_process_spawn_can_be_recorded_without_a_file_path() {
+        let (state, _dir) = test_state().await;
+        let result = lineage_record_event(
+            &state,
+            LineageEventRequest {
+                operation: "process_spawn".into(),
+                path: None,
+                related_path: None,
+                file_id: None,
+                sha256: None,
+                size: None,
+                workspace_id: None,
+                task_id: Some("task-process".into()),
+                source: Some("runner".into()),
+                evidence: Some(json!({"argv": ["python", "build.py"]})),
+                process: Some(LineageProcessInput {
+                    pid: 202,
+                    parent_pid: Some(101),
+                    started_at: Some(2),
+                    executable: Some("python".into()),
+                    command_line: Some("python build.py".into()),
+                    cwd: None,
+                }),
+            },
+        )
+        .await
+        .expect("fileless process event");
+        assert!(result["file_id"].is_null());
+        let event_path: Option<String> =
+            sqlx::query_scalar("SELECT canonical_path FROM gc_lineage_events WHERE id = ?")
+                .bind(result["event_id"].as_str().expect("event id"))
+                .fetch_one(&state.db)
+                .await
+                .expect("event row");
+        assert!(event_path.is_none());
     }
 }

@@ -30,6 +30,13 @@ follow_symlinks = false
 # Patterns are literal paths relative to the scanned root or directory prefixes ending in /**.
 exclude = [".git/**", "target/**", "node_modules/**", ".agent-gc/**", "tool-center/**", ".env"]
 
+[lineage]
+# Roots reconciled by `agent-gc lineage watch`. Explicit CLI roots are also supported.
+roots = []
+max_files = 5000
+max_bytes = 1073741824
+watch_interval_seconds = 30
+
 [policy]
 # You may raise the minimum confidence up to 1.0.
 delete_confidence = 0.98

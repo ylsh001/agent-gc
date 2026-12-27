@@ -26,6 +26,13 @@ The model receives bounded object metadata and proposes a typed lifecycle action
 persists the proposal, rechecks all safety facts at apply time, and records the result. The model
 never receives file contents or unrestricted filesystem access.
 
+Lineage tracking adds a persisted file/content graph and process call-chain evidence. Snapshot and
+watch scans discover files created outside the original runner workspace, while runners can report
+exact `read`, `write`, `copy`, `import`, `include`, `derive`, and process metadata events. This
+combination reduces missed files without pretending that a portable Rust process can observe every
+OS-level file read. Native audit integrations can feed the same event protocol when exact read
+coverage is required.
+
 ## Run
 
 ```powershell
@@ -54,6 +61,10 @@ Configuration:
 | `AGENT_GC_AI_AUTO_PROMOTE` | `false` | Allow a low-risk, high-confidence model action to approve a tool promotion automatically |
 | `RUST_LOG` | `agent_gc=info,tower_http=info` | Log filter |
 
+The TOML `[lineage]` section configures roots for continuous reconciliation, file and byte bounds,
+and the watch interval. It is independent from the workspace capture limits and can monitor more
+than one root. Managed storage and sensitive filenames remain excluded.
+
 ## CLI
 
 The standalone binary is the primary integration surface. The HTTP server remains available through
@@ -75,7 +86,37 @@ agent-gc --config .agent-gc/config.toml --json workspace scan --root $PWD
 agent-gc --config .agent-gc/config.toml workspace watch --root $PWD
 agent-gc --config .agent-gc/config.toml --json workspace status
 agent-gc --config .agent-gc/config.toml --json artifact list --state retained
+agent-gc --config .agent-gc/config.toml --json lineage scan --root $PWD --task-id task-123
+agent-gc --config .agent-gc/config.toml lineage watch --root $PWD
+agent-gc --config .agent-gc/config.toml --json lineage record --input .\lineage-event.json
+agent-gc --config .agent-gc/config.toml --json lineage graph --path $PWD\build\output.json
+agent-gc --config .agent-gc/config.toml --json lineage events --task-id task-123
 ```
+
+Runner event example:
+
+```json
+{
+  "operation": "read",
+  "path": "/work/input.json",
+  "task_id": "task-123",
+  "source": "runner",
+  "process": {
+    "pid": 1234,
+    "parent_pid": 1000,
+    "started_at": 1760000000,
+    "executable": "python",
+    "command_line": "python build.py",
+    "cwd": "/work"
+  }
+}
+```
+
+Events are append-only evidence. Repeating an observation updates the current file state and keeps
+the edge idempotent. A `copy`, `rename`, or `derive` event should put the source in `related_path`
+and the resulting file in `path`. A process event with `parent_pid` links to the most recent known
+parent process. Snapshot scans retain file presence and hashes, but cannot infer a read that was
+never reported by a runner or operating-system audit source.
 
 Tool packages use the `agent-tool.v1` manifest plus a `SKILL.md` and script entrypoints. Validate a
 package or discover packages below a directory before wiring promotion into the Tool Center.
@@ -122,6 +163,10 @@ POST /workspaces
 GET  /workspaces/{id}
 POST /workspaces/{id}/scan
 POST /workspaces/{id}/capture
+POST /lineage/events
+GET  /lineage/events
+POST /lineage/scan
+GET  /lineage/graph
 POST /sweeps
 GET  /sweeps/{id}
 POST /path-sweeps

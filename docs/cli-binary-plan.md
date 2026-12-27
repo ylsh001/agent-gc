@@ -10,12 +10,12 @@ so every entry point shares the same policy checks and audit records.
 
 ## Implementation Status
 
-The first CLI slice is implemented on the standalone branch. It provides `init`, `config show`,
-`doctor`, `serve`, bounded `workspace scan`, event-backed `workspace watch`, `workspace status`,
-`artifact list`, and Skill plus script package `tool validate` and `tool discover`. TOML settings,
-environment overrides, JSON output, and the existing HTTP compatibility adapter use the same runtime
-configuration and database state. Tool Center publication and CLI promotion commands remain the next
-stage of the migration.
+The current CLI provides `init`, `config show`, `doctor`, `serve`, bounded `workspace scan`,
+event-backed `workspace watch`, `workspace status`, `artifact list`, Skill plus script package
+`tool validate` and `tool discover`, and lineage `scan`, `watch`, `record`, `graph`, and `events`.
+TOML settings, environment overrides, JSON output, and the existing HTTP compatibility adapter use
+the same runtime configuration and database state. Tool Center publication and CLI promotion
+commands remain the next stage of the migration.
 
 ## Product Shape
 
@@ -45,6 +45,10 @@ agent-gc tool list
 agent-gc tool inspect <name>@<version>
 agent-gc tool revoke <name>@<version>
 agent-gc center sync
+agent-gc lineage scan --root <path>
+agent-gc lineage watch --root <path>
+agent-gc lineage record --input <event.json>
+agent-gc lineage graph --path <path>
 agent-gc doctor
 ```
 
@@ -83,6 +87,12 @@ max_file_bytes = 134217728
 follow_symlinks = false
 exclude = [".git/**", "target/**", "node_modules/**", ".agent-gc/**", "tool-center/**"]
 
+[lineage]
+roots = ["~/work/project"]
+max_files = 5000
+max_bytes = 1073741824
+watch_interval_seconds = 30
+
 [policy]
 delete_confidence = 0.98
 promote_confidence = 0.95
@@ -105,6 +115,19 @@ Only explicitly registered roots are watched. Symlinks are not followed. The blo
 center, dependency directories, and configured excludes are never watched. A workspace outside the
 configured allowed roots requires an explicit registration and is still checked canonically before
 any read.
+
+## File Lineage and Process Calls
+
+Lineage uses four evidence types. File nodes retain canonical paths and the latest hash, content
+nodes identify equal bytes across paths, process nodes retain PID and parent metadata, and event
+nodes preserve the source and evidence for every observation. Edges record process file use,
+source-to-result copies or derivations, equal content, and parent-child process relationships.
+
+`lineage scan` is a bounded reconciliation pass. `lineage watch` combines `notify` events with a
+full scan on every interval so a dropped platform event does not permanently hide a file. Explicit
+runner events provide exact operations and process context for files outside a registered workspace.
+Portable snapshot mode still cannot prove an unreported read. A runner or OS audit adapter must
+submit a `read` event when that distinction matters.
 
 ## Tool Package
 
